@@ -92,12 +92,14 @@ export function waveTopEdge(peaks, left, right, top, radius = 0, step = 2) {
 }
 
 /**
- * Sideways offsets that make room for magnified icons, anchored at `anchor`.
+ * Sideways offsets that make room for magnified icons.
  *
  * `items` are {x, width, extra} in row order, where `extra` is the width an
- * icon gained. The point of the row under `anchor` (usually the pointer)
- * does not move: icons before it move back, icons after it move forward, so
- * the icon drawn under the pointer is always the one that receives clicks.
+ * icon gained. With a finite `anchor`, the point of the row at that position
+ * does not move (icons before it move back, icons after it move forward).
+ * Without one (NaN), the row stays centred: it grows by the same amount at
+ * both ends. The extension uses the centred form; anchoring at the pointer
+ * made the end icons slide while moving along the dock.
  * Returns each item's offset, how far the row extends past each end, and
  * `offsetAt(position)` for anything else in the row (e.g. separators).
  */

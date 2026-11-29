@@ -289,9 +289,7 @@ class DockMagnifier {
                 // Separators have no graphic; they are only moved sideways so
                 // the spread icons do not slide under them.
                 try {
-                    const known = previousSpacers.find(spacer => spacer.actor === button);
                     _watchDestroy(button);
-                    void known;
                     spacers.push({actor: button, x: button.get_x(), width: button.get_width()});
                 } catch (_) {}
                 continue;
@@ -314,8 +312,9 @@ class DockMagnifier {
             // active their current scale and pivot are ours, not the dock's.
             items.push({button, actor: graphic, x, y, width, height,
                 originalButtonTranslationX: known?.originalButtonTranslationX ?? button.translation_x,
-                baseWidth: known?.baseWidth ?? graphic.get_width(),
-                baseHeight: known?.baseHeight ?? graphic.get_height(),
+                // Allocation is not affected by our scale, so it is always the
+                // dock's current icon size (which the dock may change).
+                baseHeight: graphic.get_height(),
                 originalScaleX: known?.originalScaleX ?? graphic.scale_x,
                 originalScaleY: known?.originalScaleY ?? graphic.scale_y,
                 shiftActor,
@@ -339,7 +338,8 @@ class DockMagnifier {
             _unwatchDestroy(actor);
             if (item.shiftActor !== actor && !items.some(i => i.shiftActor === item.shiftActor))
                 _unwatchDestroy(item.shiftActor);
-            if (!items.some(i => i.button === item.button)) _unwatchDestroy(item.button);
+            if (!items.some(i => i.button === item.button) && !spacers.some(sp => sp.actor === item.button))
+                _unwatchDestroy(item.button);
         }
         items.sort((a, b) => a.x - b.x);
         for (const old of previousSpacers) {
@@ -387,8 +387,9 @@ class DockMagnifier {
             return {button: showApps, actor: graphic, shiftActor: showApps, isShowApps: true,
                 originalButtonTranslationX: known?.originalButtonTranslationX ?? showApps.translation_x,
                 x, y, width: showApps.get_width(), height: showApps.get_height(),
-                baseWidth: known?.baseWidth ?? graphic.get_width(),
-                baseHeight: known?.baseHeight ?? graphic.get_height(),
+                // Allocation is not affected by our scale, so it is always the
+                // dock's current icon size (which the dock may change).
+                baseHeight: graphic.get_height(),
                 originalScaleX: known?.originalScaleX ?? graphic.scale_x,
                 originalScaleY: known?.originalScaleY ?? graphic.scale_y,
                 originalPivot: known?.originalPivot ?? pivot, target: known?.target ?? 1,
@@ -423,6 +424,13 @@ class DockMagnifier {
                 const width = item.button.get_width();
                 const height = item.button.get_height();
                 if (![x, y, width, height].every(Number.isFinite)) continue;
+                if (_alive(item.actor)) {
+                    const baseHeight = item.actor.get_height();
+                    if (Number.isFinite(baseHeight) && baseHeight !== item.baseHeight) {
+                        item.baseHeight = baseHeight;
+                        moved = true;
+                    }
+                }
                 if (x !== item.x || y !== item.y || width !== item.width || height !== item.height) {
                     Object.assign(item, {x, y, width, height});
                     moved = true;
@@ -448,6 +456,7 @@ class DockMagnifier {
             this._items.sort((a, b) => a.x - b.x);
             this._lastPointer = null;
         }
+        return moved;
     }
 
     _isHorizontal() {
@@ -539,11 +548,20 @@ class DockMagnifier {
         const dt = this._lastTick ? Math.min(100, (now - this._lastTick) / 1000) : 16;
         this._lastTick = now;
         const hovered = this.eventActor.hover;
-        this._updateItemGeometry();
+        const geometryMoved = this._updateItemGeometry();
+        // The dock slides when it shows/hides; clones follow its position.
+        let dockMoved = false;
+        try {
+            const [dx, dy] = this._iconsActor.get_transformed_position();
+            dockMoved = dx !== this._lastDockPosition?.[0] || dy !== this._lastDockPosition?.[1];
+            this._lastDockPosition = [dx, dy];
+        } catch (_) {}
+        let pointerMoved = false;
 
         if (hovered) {
             const [x, y] = global.get_pointer();
             if (this._lastPointer?.[0] !== x || this._lastPointer?.[1] !== y) {
+                pointerMoved = true;
                 this._lastPointer = [x, y];
                 this._logMotionEvent(x, y);
                 this._computeTargets(x, y);
@@ -565,7 +583,14 @@ class DockMagnifier {
             else settled = false;
         }
 
-        this._applyFrame();
+        // Nothing changes while the pointer rests and the wave has settled:
+        // skip the frame instead of re-placing clones and repainting at 60 Hz.
+        // The settling frame itself is still applied; only later ones skip.
+        const idle = hovered && settled && !pointerMoved && !geometryMoved && !dockMoved && !!this._overlay;
+        if (!(idle && this._idleApplied)) {
+            this._applyFrame();
+            this._idleApplied = idle;
+        }
         if (!hovered && settled) {
             this._resetAll();
             return false;
@@ -803,6 +828,8 @@ class DockMagnifier {
         }
         for (const source of [...this._clones.keys()]) this._dropClone(source);
         for (const actor of [...this._hidden.keys()]) this._unhide(actor);
+        this._lastDockPosition = null;
+        this._idleApplied = false;
         if (this._overlay) {
             const overlay = this._overlay;
             this._overlay = null;
@@ -934,7 +961,7 @@ class DockMagnifier {
     _onDestroyed() {
         this._stopTracking();
         this._destroyed = true;
-        this._connections = [];
+        this._disconnectAll();
         this._items = [];
         this._spacers = [];
         this._resetAll();
@@ -964,13 +991,17 @@ class DockMagnifier {
         this._spacers = [];
         _unwatchDestroy(this.eventActor);
         _unwatchDestroy(this._iconsActor);
+        this._disconnectAll();
+        this._items = [];
+    }
+
+    _disconnectAll() {
         for (const [actor, id] of this._connections) {
             if (_alive(actor)) {
                 try { actor.disconnect(id); } catch (_) {}
             }
         }
         this._connections = [];
-        this._items = [];
     }
 }
 

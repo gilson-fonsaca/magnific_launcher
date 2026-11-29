@@ -152,7 +152,7 @@ Or use the **GNOME Extensions** app and click the settings gear next to *Magnifi
 | **Neighbour influence** | `2.50` icon widths | 0.50 – 4.00 | Distance around the pointer over which neighbouring icons receive a smooth increase. |
 | **Neighbour falloff** | `1` | 1 – 4 | Higher values concentrate magnification closer to the pointer. |
 
-Scale follows the pointer continuously. A smooth curve maps each icon's horizontal distance from the pointer to the configured maximum, so neighbouring icons form a wave. Icons move apart to make room, anchored at the pointer, so the icon under the pointer is always the one you click. The "show apps" button takes part in the wave; separators move with their neighbours.
+Scale follows the pointer continuously. A smooth curve maps each icon's horizontal distance from the pointer to the configured maximum, so neighbouring icons form a wave. Icons move apart to make room and the row stays centred on the dock; the invisible real buttons move with the drawn icons, so clicks and tooltips land on the icon you see. The "show apps" button takes part in the wave; separators move with their neighbours.
 
 On a bottom Ubuntu Dock / Dash to Dock the dock itself is never resized: while the pointer is over it, the icons are shown through live clones in an overlay just below the dock, with a wave-shaped background that matches the dock's colour, border and corners. This keeps Desktop Icons (e.g. the trash) and intellihide unaffected.
 
