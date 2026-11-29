@@ -9,7 +9,7 @@
       <description>Upper bound for magnification, with 1.00 representing the original size.</description>
     </key>
     <key name="influence-radius" type="d">
-      <default>1.70</default>
+      <default>2.50</default>
       <range min="0.50" max="4.00"/>
       <summary>Neighbour influence radius</summary>
       <description>Distance in icon widths over which neighbouring icons receive magnification.</description>
@@ -27,7 +27,7 @@
       <description>Duration in milliseconds for icons to return to their original scale.</description>
     </key>
     <key name="curve-power" type="i">
-      <default>2</default>
+      <default>1</default>
       <range min="1" max="4"/>
       <summary>Magnification curve</summary>
       <description>Controls how quickly magnification falls off toward neighbouring icons.</description>

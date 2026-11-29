@@ -3,9 +3,10 @@
 
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
+import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {scaleAtDistance} from './magnification.js';
+import {scaleAtDistance, waveTopEdge} from './magnification.js';
 
 const UUIDS = ['ubuntu-dock@ubuntu.com', 'dash-to-dock@micxgx.gmail.com'];
 const MIN_SCALE = 1.0;
@@ -55,7 +56,59 @@ export default class MagnificLauncher extends Extension {
             (_manager, extension) => {
                 if (UUIDS.includes(extension.uuid))
                     this._scheduleAttach();
+                this._connectDockManager();
             });
+        // Ubuntu Dock finishes setting up its docks (re-adds them to the chrome
+        // and initializes them) on startup-complete. A connection made before
+        // that never receives hover changes, so attach again afterwards.
+        this._startupCompleteId = Main.layoutManager._startingUp
+            ? Main.layoutManager.connect('startup-complete', () => this._scheduleAttach())
+            : 0;
+        this._dockManager = null;
+        this._docksReadyId = 0;
+        this._connectDockManager();
+    }
+
+    _connectDockManager() {
+        // Ubuntu Dock / Dash to Dock keep their DockManager in a module-level
+        // variable. Importing the same docking.js URL returns the already
+        // loaded module instance, from which DockManager.getDefault() works.
+        let ext = null;
+        for (const uuid of UUIDS) {
+            const candidate = Main.extensionManager?.lookup(uuid);
+            if (candidate?.state === 1 && candidate.dir) {
+                ext = candidate;
+                break;
+            }
+        }
+        if (!ext) {
+            this._disconnectDockManager();
+            return;
+        }
+        const uri = ext.dir.get_child('docking.js').get_uri();
+        import(uri).then(module => {
+            if (!this._settings) return;
+            const manager = module?.DockManager?.getDefault?.() ?? null;
+            if (!manager || manager === this._dockManager) return;
+            this._disconnectDockManager();
+            try {
+                this._docksReadyId = manager.connect('docks-ready', () => this._scheduleAttach());
+                this._dockManager = manager;
+            } catch (_) {
+                this._docksReadyId = 0;
+            }
+        }).catch(error => {
+            if (this._settings?.get_boolean('debug-logging'))
+                log(`[MagnificLauncher] dock manager unavailable: ${error}`);
+        });
+    }
+
+    _disconnectDockManager() {
+        if (this._dockManager && this._docksReadyId) {
+            try { this._dockManager.disconnect(this._docksReadyId); } catch (_) {}
+        }
+        this._dockManager = null;
+        this._docksReadyId = 0;
     }
 
     disable() {
@@ -63,12 +116,15 @@ export default class MagnificLauncher extends Extension {
             [Main.overview, this._overviewHiddenId],
             [Main.layoutManager, this._monitorChangedId],
             [Main.extensionManager, this._extensionChangedId],
+            [Main.layoutManager, this._startupCompleteId],
         ]) {
             if (id) {
                 try { object.disconnect(id); } catch (_) {}
             }
         }
         this._overviewHiddenId = this._monitorChangedId = this._extensionChangedId = 0;
+        this._startupCompleteId = 0;
+        this._disconnectDockManager();
         if (this._attachIdleId) {
             GLib.source_remove(this._attachIdleId);
             this._attachIdleId = 0;
@@ -88,10 +144,10 @@ export default class MagnificLauncher extends Extension {
     }
 
     _attachToDocks() {
-        for (const {eventActor, iconsActor} of _findDashContainers()) {
+        for (const {eventActor, iconsActor, dockActor, backgroundActor} of _findDashContainers()) {
             if (!eventActor || this._controllers.some(c => c.eventActor === eventActor)) continue;
             const controller = new DockMagnifier(eventActor, iconsActor, this._settings,
-                () => this._scheduleAttach());
+                () => this._scheduleAttach(), {dockActor, backgroundActor});
             if (controller.attach()) this._controllers.push(controller);
         }
     }
@@ -110,14 +166,14 @@ function _findDashContainers() {
     if (ubuntu?.state === 1 || dtd?.state === 1) {
         for (const {actor} of tracked) {
             if (actor?._box && actor?.dash?._box)
-                results.push({eventActor: actor._box, iconsActor: actor.dash._box});
+                results.push({eventActor: actor._box, iconsActor: actor.dash._box, ..._overlayTargetsFor(actor)});
         }
     }
     if (!results.length && dtd?.state === 1 && dtd.stateObj?.dockManager) {
         const docks = dtd.stateObj.dockManager._allDocks ?? dtd.stateObj.dockManager.docks ?? [];
         for (const dock of docks) {
             if (dock?._box && dock?.dash?._box)
-                results.push({eventActor: dock._box, iconsActor: dock.dash._box});
+                results.push({eventActor: dock._box, iconsActor: dock.dash._box, ..._overlayTargetsFor(dock)});
         }
     }
     if (!results.length) {
@@ -136,8 +192,34 @@ function _findDashContainers() {
     return results;
 }
 
+// Ubuntu Dock clips the dock to its own bounds (the slide container sets a
+// clip and `dash` is painted into an offscreen buffer of its exact size), and
+// any change to the dock's size is propagated to Desktop Icons (usable area
+// margins) and to intellihide. So the dock is never resized: while the effect
+// is active, the icons are shown through live clones in an overlay placed just
+// below the dock, together with a wave-shaped background drawn there. Only
+// bottom docks use the overlay; other positions only scale icons in place.
+function _overlayTargetsFor(dock) {
+    const none = {dockActor: null, backgroundActor: null};
+    try {
+        const name = dock.get_style_class_name?.() ?? '';
+        if (!name.split(/\s+/).includes('bottom')) return none;
+    } catch (_) {
+        return none;
+    }
+    return {dockActor: dock, backgroundActor: dock?.dash?._background ?? null};
+}
+
 class DockMagnifier {
-    constructor(eventActor, iconsActor, settings, onDestroyed) {
+    constructor(eventActor, iconsActor, settings, onDestroyed, {dockActor = null, backgroundActor = null} = {}) {
+        this._dockActor = dockActor;
+        this._backgroundActor = backgroundActor;
+        this._overlay = null;
+        this._waveArea = null;
+        this._waveGeometry = null;
+        this._clones = new Map();
+        this._hidden = new Map();
+        this._lastTick = 0;
         this.eventActor = eventActor;
         this._iconsActor = iconsActor ?? eventActor;
         this._settings = settings;
@@ -155,6 +237,8 @@ class DockMagnifier {
         if (!_alive(this.eventActor) || !_alive(this._iconsActor)) return false;
         _watchDestroy(this.eventActor);
         _watchDestroy(this._iconsActor);
+        for (const actor of [this._dockActor, this._backgroundActor])
+            if (_alive(actor)) _watchDestroy(actor);
         this._refreshItems();
         try {
             this._connect(this.eventActor, 'destroy', () => this._onDestroyed());
@@ -184,12 +268,24 @@ class DockMagnifier {
         if (!_alive(this._iconsActor)) return;
         const previous = new Map(this._items.map(item => [item.actor, item]));
         const items = [];
+        const previousSpacers = this._spacers ?? [];
+        const spacers = [];
         for (const button of this._iconsActor.get_children()) {
             if (!_alive(button) || !button.visible) continue;
             // Never animate the dock item itself: Magic Lamp and the dock use it
             // for window geometry. Animate only its icon graphic when exposed.
             const graphic = _graphicActor(button);
-            if (!_validDimensions(graphic)) continue;
+            if (!_validDimensions(graphic)) {
+                // Separators have no graphic; they are only moved sideways so
+                // the spread icons do not slide under them.
+                try {
+                    const known = previousSpacers.find(spacer => spacer.actor === button);
+                    _watchDestroy(button);
+                    void known;
+                    spacers.push({actor: button, x: button.get_x(), width: button.get_width()});
+                } catch (_) {}
+                continue;
+            }
             _watchDestroy(graphic);
             _watchDestroy(button);
             const [x, y] = button.get_position();
@@ -199,17 +295,38 @@ class DockMagnifier {
                 continue;
             let pivot = [0.5, 0.5];
             try { pivot = graphic.get_pivot_point(); } catch (_) {}
+            // Running-window indicators live next to the graphic in the app
+            // icon's container; shift that container so they move with it.
+            const shiftActor = _shiftActorFor(button, graphic);
+            if (shiftActor !== graphic) _watchDestroy(shiftActor);
+            const known = previous.get(graphic);
             items.push({button, actor: graphic, x, y, width, height,
                 baseWidth: graphic.get_width(), baseHeight: graphic.get_height(),
                 originalScaleX: graphic.scale_x, originalScaleY: graphic.scale_y,
-                originalPivot: pivot, target: 1});
+                originalTranslationX: known?.originalTranslationX ?? graphic.translation_x,
+                shiftActor,
+                originalPivot: pivot, target: 1,
+                scale: known?.scale ?? 1});
             previous.delete(graphic);
         }
         for (const [actor, item] of previous) {
             _resetGraphic(actor, item);
             _unwatchDestroy(actor);
+            if (item.shiftActor !== actor && !items.some(i => i.shiftActor === item.shiftActor))
+                _unwatchDestroy(item.shiftActor);
             if (!items.some(i => i.button === item.button)) _unwatchDestroy(item.button);
         }
+        const showAppsItem = this._showAppsItem(previous);
+        if (showAppsItem) {
+            items.push(showAppsItem);
+            previous.delete(showAppsItem.actor);
+        }
+        items.sort((a, b) => a.x - b.x);
+        for (const old of previousSpacers) {
+            if (spacers.some(spacer => spacer.actor === old.actor)) continue;
+            if (!items.some(item => item.button === old.actor)) _unwatchDestroy(old.actor);
+        }
+        this._spacers = spacers;
         this._items = items;
         this._log(`cached ${items.length} graphic icons`);
         if (items.length === 0) {
@@ -230,38 +347,87 @@ class DockMagnifier {
         }
     }
 
-    _update(stageX, stageY) {
+    // The "show apps" button lives outside the icon box, at one end of the
+    // row. It is animated like any other icon so the wave includes it.
+    _showAppsItem(previous = new Map()) {
+        const showApps = this._dockActor?.dash?._showAppsIcon ?? null;
+        const graphic = showApps?.icon ?? null;
+        if (!_alive(showApps) || !showApps.visible || !_validDimensions(graphic)) return null;
+        try {
+            const known = previous.get(graphic);
+            const [x, y] = this._showAppsOffset(showApps);
+            let pivot = [0.5, 0.5];
+            try { pivot = graphic.get_pivot_point(); } catch (_) {}
+            _watchDestroy(showApps);
+            _watchDestroy(graphic);
+            return {button: showApps, actor: graphic, shiftActor: showApps, isShowApps: true,
+                x, y, width: showApps.get_width(), height: showApps.get_height(),
+                baseWidth: graphic.get_width(), baseHeight: graphic.get_height(),
+                originalScaleX: known?.originalScaleX ?? graphic.scale_x,
+                originalScaleY: known?.originalScaleY ?? graphic.scale_y,
+                originalPivot: known?.originalPivot ?? pivot, target: 1,
+                scale: known?.scale ?? 1};
+        } catch (_) {
+            return null;
+        }
+    }
+
+    // Position of the show-apps button in the icon box's coordinates.
+    _showAppsOffset(showApps) {
+        const [ax, ay] = showApps.get_transformed_position();
+        const [bx, by] = this._iconsActor.get_transformed_position();
+        if (![ax, ay, bx, by].every(Number.isFinite)) throw new Error('not laid out');
+        return [ax - bx, ay - by];
+    }
+
+    _updateShowAppsItem() {
+        const item = this._items.find(i => i.isShowApps);
+        if (!item) {
+            // Not laid out when the items were cached; add it once it is.
+            const added = this._showAppsItem();
+            if (added) {
+                this._items.push(added);
+                this._items.sort((a, b) => a.x - b.x);
+            }
+            return;
+        }
+        if (!_alive(item.button)) return;
+        try {
+            [item.x, item.y] = this._showAppsOffset(item.button);
+            item.width = item.button.get_width();
+            item.height = item.button.get_height();
+        } catch (_) {}
+    }
+
+    _isHorizontal() {
+        try { return !this._iconsActor.get_layout_manager?.()?.vertical && !this._iconsActor.vertical; } catch (_) { return true; }
+    }
+
+    _computeTargets(stageX, stageY) {
         if (!Number.isFinite(stageX) || !Number.isFinite(stageY) || !_alive(this._iconsActor)) return;
         const [ok, x, y] = this._iconsActor.transform_stage_point(stageX, stageY);
         if (!ok || !Number.isFinite(x) || !Number.isFinite(y)) return;
         const maxScale = _bounded(this._settings.get_double('max-scale'), 1.0, MAX_SCALE_LIMIT, 1.30);
-        const radius = _bounded(this._settings.get_double('influence-radius'), 0.5, 4.0, 1.7);
-        const duration = _boundedInt(this._settings.get_int('transition-duration'), 0, 1000, 150);
+        const radius = _bounded(this._settings.get_double('influence-radius'), 0.5, 4.0, 2.5);
         const curve = Math.max(1, Math.min(4, this._settings.get_int('curve-power')));
-        const shouldLogScale = this._settings.get_boolean('debug-logging') &&
-            GLib.get_monotonic_time() - this._lastScaleLogTime >= 500000;
+        const horizontal = this._isHorizontal();
         let nearestDistance = Infinity;
         let nearestScale = MIN_SCALE;
 
         for (const item of this._items) {
-            if (!_alive(item.actor) || !_alive(item.button)) continue;
-            const cx = item.x + item.width / 2;
-            const cy = item.y + item.height / 2;
-            // Scale distance by the stable layout allocation, never by the
-            // transformed graphic's bounds. Radius is expressed in icon widths.
-            const nx = (x - cx) / Math.max(item.width, MIN_ICON_SIZE);
-            const ny = (y - cy) / Math.max(item.height, MIN_ICON_SIZE);
-            const d = Math.hypot(nx, ny);
-            const scale = scaleAtDistance(d, maxScale, radius, curve);
+            // Distance along the dock only, in units of the stable layout
+            // size of each item (never the transformed graphic's bounds).
+            const d = horizontal
+                ? Math.abs(x - (item.x + item.width / 2)) / Math.max(item.width, MIN_ICON_SIZE)
+                : Math.abs(y - (item.y + item.height / 2)) / Math.max(item.height, MIN_ICON_SIZE);
+            item.target = scaleAtDistance(d, maxScale, radius, curve);
             if (d < nearestDistance) {
                 nearestDistance = d;
-                nearestScale = scale;
+                nearestScale = item.target;
             }
-            if (Math.abs(scale - item.target) < 0.003) continue;
-            item.target = scale;
-            _animateGraphic(item.actor, scale, duration, item);
         }
-        if (shouldLogScale) {
+        if (this._settings.get_boolean('debug-logging') &&
+            GLib.get_monotonic_time() - this._lastScaleLogTime >= 500000) {
             this._lastScaleLogTime = GLib.get_monotonic_time();
             this._log(`pointer local=${Math.round(x)},${Math.round(y)} icons=${this._items.length} nearest-distance=${Number.isFinite(nearestDistance) ? nearestDistance.toFixed(2) : 'none'} target=${nearestScale.toFixed(3)}`);
         }
@@ -269,32 +435,19 @@ class DockMagnifier {
 
     _onHoverChanged() {
         if (!_alive(this.eventActor)) return;
-        const hovered = this.eventActor.hover;
-        this._log(`hover=${hovered}`);
-        if (hovered) {
-            this._startTracking();
-        } else {
-            this._stopTracking();
-            this._scheduleRestore();
-        }
+        this._log(`hover=${this.eventActor.hover}`);
+        this._startTracking();
     }
+
 
     _startTracking() {
         if (this._trackId) return;
         this._lastPointer = null;
+        this._lastTick = 0;
         this._trackId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
-            if (!_alive(this.eventActor) || !this.eventActor.hover) {
-                this._trackId = 0;
-                this._scheduleRestore();
-                return GLib.SOURCE_REMOVE;
-            }
-            const [x, y] = global.get_pointer();
-            if (this._lastPointer?.[0] !== x || this._lastPointer?.[1] !== y) {
-                this._lastPointer = [x, y];
-                this._logMotionEvent(x, y);
-                this._update(x, y);
-            }
-            return GLib.SOURCE_CONTINUE;
+            if (this._tick()) return GLib.SOURCE_CONTINUE;
+            this._trackId = 0;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -304,6 +457,394 @@ class DockMagnifier {
         this._trackId = 0;
     }
 
+    // One frame of the wave: follow the pointer while hovered, ease every icon
+    // (scale and spread) toward its target, and
+    // stop once everything is back at rest after the pointer left.
+    _tick() {
+        if (!_alive(this.eventActor) || !_alive(this._iconsActor)) return false;
+        const now = GLib.get_monotonic_time();
+        const dt = this._lastTick ? Math.min(100, (now - this._lastTick) / 1000) : 16;
+        this._lastTick = now;
+        const hovered = this.eventActor.hover;
+        this._updateShowAppsItem();
+
+        if (hovered) {
+            const [x, y] = global.get_pointer();
+            if (this._lastPointer?.[0] !== x || this._lastPointer?.[1] !== y) {
+                this._lastPointer = [x, y];
+                this._logMotionEvent(x, y);
+                this._computeTargets(x, y);
+            }
+        } else {
+            this._lastPointer = null;
+            for (const item of this._items) item.target = 1;
+        }
+
+        const duration = hovered
+            ? _boundedInt(this._settings.get_int('transition-duration'), 0, 1000, 150)
+            : _boundedInt(this._settings.get_int('restore-duration'), 0, 1000, 150);
+        // Exponential smoothing; reaches ~95% of the target within `duration`.
+        const alpha = duration <= 0 ? 1 : 1 - Math.exp(-3 * dt / duration);
+        let settled = true;
+        for (const item of this._items) {
+            item.scale += (item.target - item.scale) * alpha;
+            if (Math.abs(item.target - item.scale) < 0.001) item.scale = item.target;
+            else settled = false;
+        }
+        this._applyFrame();
+        if (!hovered && settled) {
+            this._resetAll();
+            return false;
+        }
+        return true;
+    }
+
+
+
+
+
+    _overlayMode() {
+        return _alive(this._dockActor) && _alive(this._backgroundActor) && this._isHorizontal();
+    }
+
+    _applyFrame() {
+        const overlay = this._overlayMode() && this._ensureOverlay();
+        const extras = this._items.map(item => overlay ? item.width * (item.scale - 1) : 0);
+        const total = extras.reduce((a, b) => a + b, 0);
+        const used = new Set();
+        let before = 0;
+        this._items.forEach((item, index) => {
+            // Neighbours are pushed apart by the extra width of every icon on
+            // their side; the whole row stays centred on the dock.
+            const shift = before + extras[index] / 2 - total / 2;
+            before += extras[index];
+            item.shift = shift;
+            _applyGraphic(item, item.scale);
+            this._applyOverlays(item);
+            if (overlay) {
+                const placed = this._placeClone(item.shiftActor, shift);
+                if (placed) {
+                    used.add(item.shiftActor);
+                    item.cloneX = placed[0];
+                }
+            }
+        });
+        if (!overlay) return;
+        for (const spacer of this._spacers ?? []) {
+            // A separator moves by the extra width of every icon before it.
+            const centre = spacer.x + spacer.width / 2;
+            let extraBefore = 0;
+            this._items.forEach((item, index) => {
+                if (item.x + item.width / 2 < centre) extraBefore += extras[index];
+            });
+            if (this._placeClone(spacer.actor, extraBefore - total / 2)) used.add(spacer.actor);
+        }
+        // Drop clones whose source left the dock.
+        for (const source of [...this._clones.keys()]) {
+            if (!used.has(source)) this._dropClone(source);
+        }
+        this._hide(this._backgroundActor);
+        this._updateWave(total);
+    }
+
+    _ensureOverlay() {
+        if (this._overlay && _alive(this._overlay)) return true;
+        const dock = this._dockActor;
+        const parent = dock?.get_parent?.();
+        if (!_alive(dock) || !_alive(parent)) return false;
+        try {
+            // The overlay must have a real size: an unallocated, empty actor
+            // has an undefined transformed position and is culled, so nothing
+            // placed in it is painted.
+            const overlay = new Clutter.Actor({
+                name: 'magnific-launcher-overlay',
+                reactive: false,
+                x: 0,
+                y: 0,
+                width: Math.max(1, parent.width || global.stage.width),
+                height: Math.max(1, parent.height || global.stage.height),
+            });
+            parent.insert_child_below(overlay, dock);
+            _watchDestroy(overlay);
+            const area = new St.DrawingArea({reactive: false});
+            area.connect('repaint', () => this._paintWave(area));
+            overlay.add_child(area);
+            _watchDestroy(area);
+            this._overlay = overlay;
+            this._waveArea = area;
+            this._waveSized = false;
+            return true;
+        } catch (error) {
+            this._log(`overlay unavailable: ${error}`);
+            return false;
+        }
+    }
+
+    // Stage position of the overlay's origin, from its parent (always laid
+    // out) rather than from the overlay itself, which may not be allocated yet.
+    _overlayOrigin() {
+        let x = 0;
+        let y = 0;
+        try {
+            const [px, py] = this._overlay.get_parent().get_transformed_position();
+            if (Number.isFinite(px)) x += px;
+            if (Number.isFinite(py)) y += py;
+            x += this._overlay.x || 0;
+            y += this._overlay.y || 0;
+        } catch (_) {}
+        return [x, y];
+    }
+
+    // Shows `source` through a live clone at its resting place plus `shift`,
+    // hiding the real actor. A clone paints its source with the clone's own
+    // opacity, so it stays visible while the source is transparent.
+    _placeClone(source, shift) {
+        if (!_alive(source) || !_alive(this._overlay)) return null;
+        try {
+            let clone = this._clones.get(source);
+            if (!clone || !_alive(clone)) {
+                clone = new Clutter.Clone({source, reactive: false});
+                this._overlay.add_child(clone);
+                _watchDestroy(clone);
+                this._clones.set(source, clone);
+            }
+            const [sx, sy] = source.get_transformed_position();
+            const [ox, oy] = this._overlayOrigin();
+            const [width, height] = source.get_size();
+            const x = Math.round(sx - ox + shift);
+            clone.set_position(x, Math.round(sy - oy));
+            clone.set_size(width, height);
+            this._hide(source);
+            return [x, sy - oy];
+        } catch (error) {
+            this._log(`clone failed: ${error}`);
+            return null;
+        }
+    }
+
+    _dropClone(source) {
+        const clone = this._clones.get(source);
+        this._clones.delete(source);
+        if (clone && _alive(clone)) {
+            _unwatchDestroy(clone);
+            try { clone.destroy(); } catch (_) {}
+        }
+        this._unhide(source);
+    }
+
+    _hide(actor) {
+        if (!_alive(actor)) return;
+        if (!this._hidden.has(actor)) {
+            this._hidden.set(actor, actor.opacity);
+            _watchDestroy(actor);
+        }
+        if (actor.opacity !== 0) actor.opacity = 0;
+    }
+
+    _unhide(actor) {
+        if (!this._hidden.has(actor)) return;
+        const opacity = this._hidden.get(actor);
+        this._hidden.delete(actor);
+        if (_alive(actor)) {
+            try { actor.opacity = opacity; } catch (_) {}
+        }
+    }
+
+    // Computes, outside the paint cycle, everything the wave repaint needs.
+    // The repaint handler must not query actors: queries that force a
+    // relayout while the drawing area's buffer is mapped crashed GNOME Shell.
+    _updateWave(total) {
+        const area = this._waveArea;
+        const background = this._backgroundActor;
+        if (!_alive(area) || !_alive(background)) return;
+        try {
+            const extents = background.get_transformed_extents();
+            const [ox, oy] = this._overlayOrigin();
+            const bx = extents.origin.x - ox;
+            const by = extents.origin.y - oy;
+            const bw = extents.size.width;
+            const bh = extents.size.height;
+            if (!this._waveSized) {
+                // Fixed size for the whole activation, large enough for the
+                // widest spread and the tallest icon; only moved afterwards.
+                const maxScale = _bounded(this._settings.get_double('max-scale'), 1.0, MAX_SCALE_LIMIT, 1.30);
+                const radius = _bounded(this._settings.get_double('influence-radius'), 0.5, 4.0, 2.5);
+                const maxWidth = Math.max(0, ...this._items.map(item => item.width));
+                const maxHeight = Math.max(0, ...this._items.map(item => item.baseHeight * (item.originalScaleY ?? 1)));
+                this._waveMarginX = Math.ceil(maxWidth * (maxScale - 1) * (radius + 1)) + 8;
+                this._waveMarginY = Math.ceil(maxHeight * (maxScale - 1)) + 8;
+                area.set_size(Math.ceil(bw) + 2 * this._waveMarginX, Math.ceil(bh) + this._waveMarginY);
+                this._waveSized = true;
+            }
+            const ax = Math.round(bx - this._waveMarginX);
+            const ay = Math.round(by - this._waveMarginY);
+            area.set_position(ax, ay);
+
+            const node = background.get_theme_node();
+            const border = Math.max(0, node.get_border_width(St.Side.TOP));
+            const inset = border / 2;
+            const left = bx - ax - total / 2 + inset;
+            const right = bx - ax + bw + total / 2 - inset;
+            const top = by - ay + inset;
+            const bottom = by - ay + bh - inset;
+            if (right - left < 1 || bottom - top < 1) {
+                this._waveGeometry = null;
+                return;
+            }
+            const radius = Math.max(0, Math.min(node.get_border_radius(St.Corner.TOPLEFT),
+                (bottom - top) / 2, (right - left) / 2));
+            const peaks = [];
+            for (const item of this._items) {
+                if (item.cloneX === undefined || !_alive(item.actor)) continue;
+                // Centre of the icon graphic inside its (cloned) container.
+                let gx = 0;
+                for (let actor = item.actor; actor && actor !== item.shiftActor; actor = actor.get_parent())
+                    gx += actor.get_x();
+                peaks.push({
+                    x: item.cloneX + gx + item.actor.get_width() / 2 - ax,
+                    lift: item.baseHeight * (item.originalScaleY ?? 1) * (item.scale - 1),
+                });
+            }
+            this._waveGeometry = {
+                left, right, top, bottom, radius, border, peaks,
+                fill: node.get_background_color(),
+                stroke: border > 0 ? node.get_border_color(St.Side.TOP) : null,
+            };
+            area.queue_repaint();
+        } catch (error) {
+            this._log(`wave geometry failed: ${error}`);
+            this._waveGeometry = null;
+        }
+    }
+
+    _resetAll() {
+        this._resetOverlays();
+        for (const item of this._items) {
+            item.scale = item.target = 1;
+            item.cloneX = undefined;
+            _resetGraphic(item.actor, item);
+        }
+        for (const source of [...this._clones.keys()]) this._dropClone(source);
+        for (const actor of [...this._hidden.keys()]) this._unhide(actor);
+        if (this._overlay) {
+            const overlay = this._overlay;
+            this._overlay = null;
+            this._waveArea = null;
+            this._waveGeometry = null;
+            if (_alive(overlay)) {
+                _unwatchDestroy(overlay);
+                try { overlay.destroy(); } catch (_) {}
+            }
+        }
+    }
+
+    _paintWave(area) {
+        const cr = area.get_context();
+        try {
+            const g = this._waveGeometry;
+            if (!g) return;
+            const {left, right, top, bottom, radius} = g;
+            const edge = waveTopEdge(g.peaks, left, right, top, radius);
+            const first = edge[0];
+            const last = edge[edge.length - 1];
+            cr.newPath();
+            if (radius > 0) {
+                // Corners follow the edge height, so an icon at either end of
+                // the dock lifts its corner instead of being cut by it.
+                cr.moveTo(left, bottom - radius);
+                cr.lineTo(left, first.y + radius);
+                cr.arc(left + radius, first.y + radius, radius, Math.PI, 1.5 * Math.PI);
+                for (const point of edge) cr.lineTo(point.x, point.y);
+                cr.arc(right - radius, last.y + radius, radius, -0.5 * Math.PI, 0);
+                cr.lineTo(right, bottom - radius);
+                cr.arc(right - radius, bottom - radius, radius, 0, 0.5 * Math.PI);
+                cr.lineTo(left + radius, bottom);
+                cr.arc(left + radius, bottom - radius, radius, 0.5 * Math.PI, Math.PI);
+            } else {
+                cr.moveTo(left, bottom);
+                cr.lineTo(left, first.y);
+                for (const point of edge) cr.lineTo(point.x, point.y);
+                cr.lineTo(right, last.y);
+                cr.lineTo(right, bottom);
+            }
+            cr.closePath();
+            cr.setSourceColor(g.fill);
+            if (g.stroke) {
+                cr.fillPreserve();
+                cr.setSourceColor(g.stroke);
+                cr.setLineWidth(g.border);
+                cr.stroke();
+            } else {
+                cr.fill();
+            }
+        } catch (error) {
+            this._log(`wave paint failed: ${error}`);
+        } finally {
+            cr.$dispose();
+        }
+    }
+
+
+
+
+
+    // Badges (notification count) and the progress overlay live beside the
+    // icon graphic in its container and are created/destroyed by the dock at
+    // any time, so they are looked up every frame. The badge follows the point
+    // of the icon it is anchored to without growing; the progress overlay is
+    // drawn over the icon and scales with it.
+    _applyOverlays(item) {
+        const overlays = _overlaysFor(item);
+        if (!overlays.length) return;
+        this._touchedOverlays ??= new Map();
+        const graphic = item.actor;
+        const factor = _bounded(item.scale, MIN_SCALE, MAX_SCALE_LIMIT, MIN_SCALE);
+        try {
+            // Pivot of the scaled graphic (bottom centre), in container space.
+            const pivotX = graphic.get_x() + graphic.get_width() / 2;
+            const pivotY = graphic.get_y() + graphic.get_height();
+            for (const {actor, kind} of overlays) {
+                if (!this._touchedOverlays.has(actor)) {
+                    let pivot = [0.5, 0.5];
+                    try { pivot = actor.get_pivot_point(); } catch (_) {}
+                    this._touchedOverlays.set(actor, {
+                        translationX: actor.translation_x, translationY: actor.translation_y,
+                        scaleX: actor.scale_x, scaleY: actor.scale_y, pivot,
+                    });
+                    _watchDestroy(actor);
+                }
+                const original = this._touchedOverlays.get(actor);
+                const width = actor.get_width();
+                const height = actor.get_height();
+                if (kind === 'scale' && width > 0 && height > 0) {
+                    actor.set_pivot_point((pivotX - actor.get_x()) / width, (pivotY - actor.get_y()) / height);
+                    actor.set_scale(original.scaleX * factor, original.scaleY * factor);
+                } else if (kind === 'badge') {
+                    const centreX = actor.get_x() + width / 2;
+                    const centreY = actor.get_y() + height / 2;
+                    actor.translation_x = original.translationX + (centreX - pivotX) * (factor - 1);
+                    actor.translation_y = original.translationY + (centreY - pivotY) * (factor - 1);
+                }
+            }
+        } catch (_) {}
+    }
+
+    _resetOverlays() {
+        for (const [actor, original] of this._touchedOverlays ?? []) {
+            if (_alive(actor)) {
+                try {
+                    actor.translation_x = original.translationX;
+                    actor.translation_y = original.translationY;
+                    actor.set_scale(original.scaleX, original.scaleY);
+                    actor.set_pivot_point(original.pivot[0], original.pivot[1]);
+                } catch (_) {}
+            }
+            _unwatchDestroy(actor);
+        }
+        this._touchedOverlays?.clear();
+    }
+
+
     _logMotionEvent(x, y) {
         if (!this._settings.get_boolean('debug-logging')) return;
         const now = GLib.get_monotonic_time();
@@ -312,20 +853,13 @@ class DockMagnifier {
         this._log(`pointer stage=${Math.round(x)},${Math.round(y)}`);
     }
 
-    _scheduleRestore() {
-        const delay = _boundedInt(this._settings.get_int('restore-duration'), 0, 1000, 150);
-        // Restoration is an animation itself. No extra delay/polling source.
-        for (const item of this._items) {
-            item.target = 1;
-            _animateGraphic(item.actor, 1, delay, item);
-        }
-    }
-
     _onDestroyed() {
         this._stopTracking();
         this._destroyed = true;
         this._connections = [];
         this._items = [];
+        this._spacers = [];
+        this._resetAll();
         this._onDestroyedCallback();
     }
 
@@ -336,11 +870,16 @@ class DockMagnifier {
 
     detach() {
         this._stopTracking();
+        this._resetAll();
+        _unwatchDestroy(this._backgroundActor);
+        _unwatchDestroy(this._dockActor);
         for (const item of this._items) {
-            _resetGraphic(item.actor, item);
             _unwatchDestroy(item.actor);
             _unwatchDestroy(item.button);
+            if (item.shiftActor !== item.actor) _unwatchDestroy(item.shiftActor);
         }
+        for (const spacer of this._spacers ?? []) _unwatchDestroy(spacer.actor);
+        this._spacers = [];
         _unwatchDestroy(this.eventActor);
         _unwatchDestroy(this._iconsActor);
         for (const [actor, id] of this._connections) {
@@ -404,22 +943,40 @@ function _boundedInt(value, min, max, fallback) {
     return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback;
 }
 
-function _animateGraphic(actor, scale, duration, item = null) {
-    if (!_validDimensions(actor)) return;
+function _applyGraphic(item, scale) {
+    const actor = item.actor;
+    if (!_alive(actor)) return;
     const factor = _bounded(scale, MIN_SCALE, MAX_SCALE_LIMIT, MIN_SCALE);
-    const targetX = (item?.originalScaleX ?? 1) * factor;
-    const targetY = (item?.originalScaleY ?? 1) * factor;
     try {
         actor.set_pivot_point(0.5, 1.0);
-        if (Math.abs(actor.scale_x - targetX) < 0.002 && Math.abs(actor.scale_y - targetY) < 0.002)
-            return;
-        actor.ease({
-            scale_x: targetX,
-            scale_y: targetY,
-            duration: _boundedInt(duration, 0, 1000, 150),
-            mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
-        });
+        actor.set_scale((item.originalScaleX ?? 1) * factor, (item.originalScaleY ?? 1) * factor);
     } catch (_) {}
+}
+
+function _overlaysFor(item) {
+    const appIcon = item.button?.child ?? null;
+    const container = item.shiftActor;
+    const overlays = [];
+    for (const indicator of appIcon?._indicator?._indicators ?? []) {
+        for (const [actor, kind] of [[indicator?._notificationBadgeBin, 'badge'],
+            [indicator?._progressOverlayArea, 'scale']]) {
+            // Only touch overlays that sit in the container moving with the icon.
+            if (_alive(actor) && actor.get_parent?.() === container && actor.visible)
+                overlays.push({actor, kind});
+        }
+    }
+    return overlays;
+}
+
+function _shiftActorFor(button, graphic) {
+    const appIcon = button.child ?? button;
+    const container = appIcon?._iconContainer;
+    if (!_alive(container) || container === graphic) return graphic;
+    // Only use the container if it really holds the graphic.
+    for (let actor = graphic.get_parent(); actor && actor !== button; actor = actor.get_parent()) {
+        if (actor === container) return container;
+    }
+    return graphic;
 }
 
 function _resetGraphic(actor, original = null) {

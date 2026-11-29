@@ -67,8 +67,23 @@ Pendiente: verificar en el escritorio que Magic Lamp y la ocultación inteligent
 
 Se guardó una copia completa en `/tmp/magnific-launcher-backup-20261128-230600`. Para rollback, deshabilitar solo Magnific Launcher, restaurar esa copia completa en `~/.local/share/gnome-shell/extensions/magnific-launcher@gilsonf/`, recompilar `schemas/gschemas.compiled` con `glib-compile-schemas` y volver a habilitar Magnific Launcher. No hace falta tocar Ubuntu Dock, Magic Lamp, GSettings de Ubuntu Dock ni su CSS. Si el cambio no carga en Wayland tras desactivar/activar, no reiniciar GNOME Shell sin autorización.
 
+## Efecto de onda (2026-11-29, segunda iteración)
+
+A pedido del usuario se pasó de ampliar iconos aislados a un efecto de onda tipo macOS. Problemas encontrados y decisiones:
+
+- **Arranque:** la primera conexión, hecha antes de que Ubuntu Dock termine de inicializar sus docks (`startup-complete`), no recibía `notify::hover`. Ahora la extensión se reconecta en `startup-complete` y en la señal `docks-ready` del `DockManager` (obtenido importando el mismo `docking.js` de Ubuntu Dock). Confirmado por el usuario: funciona al iniciar sesión sin abrir el gestor de extensiones.
+- **Onda de iconos:** distancia solo horizontal, curva `curve-power` 1 y radio `influence-radius` 2.5 por defecto, animación por frame con suavizado exponencial. Los iconos se separan (cada uno empuja a sus vecinos según su ancho extra) y la fila queda centrada. El botón "mostrar aplicaciones" se anima como un icono más.
+- **Recortes y tamaño del Dock:** Ubuntu Dock recorta el dock a sus límites (`set_clip` del contenedor deslizante y `dash` con `offscreen_redirect: ALWAYS`) y propaga cualquier cambio de tamaño a Desktop Icons (márgenes del área usable) y a intellihide. Hacer crecer el dock provocaba que la papelera del escritorio saltara a otro monitor. Solución: el dock real nunca cambia de tamaño; mientras el efecto está activo, una capa (`magnific-launcher-overlay`) bajo el dock en `uiGroup` muestra clones en vivo (`Clutter.Clone`) de cada contenedor de icono, de los separadores y del botón de aplicaciones, y los originales se ocultan con opacidad 0. Los clones incluyen puntos de ventanas abiertas, contador de alertas (que sigue la esquina del icono sin crecer) y barra de progreso (que escala con el icono).
+- **Fondo con forma de onda:** se oculta el fondo de Ubuntu Dock y se dibuja uno propio con Cairo (`St.DrawingArea`) usando color, borde y radio del tema del fondo real (incluye la transparencia que Ubuntu Dock fija en su estilo en línea; escribir ese estilo lo volvía negro). El borde superior es una interpolación cúbica monótona (Fritsch–Carlson) por los centros de los iconos, sin escalones, y las esquinas suben con el icono del extremo (`waveTopEdge` en `magnification.js`, con pruebas).
+- **Caída de GNOME Shell (SIGSEGV):** una versión consultaba actores dentro del manejador `repaint` del área de dibujo mientras el layout cambiaba cada frame; aparecieron aserciones `cogl_buffer_dispose` y luego la caída, tras la cual GNOME activó `disable-user-extensions`. Ahora toda la geometría se calcula fuera del ciclo de pintado y el área tiene tamaño fijo por activación. Sin aserciones ni caídas desde entonces.
+- **Capa invisible:** un `Clutter.Actor` vacío y sin tamaño tiene posición transformada `NaN` y se descarta al pintar; la capa se crea con el tamaño de su contenedor y su origen se calcula desde el padre.
+
+Desarrollo: con `global.context.unsafe_mode = true` es posible recargar el código sin cerrar sesión importando una copia con URL distinta y sustituyendo la instancia de la extensión (solo para desarrollo).
+
+Pendiente: confirmar en uso normal Magic Lamp, intellihide y clics sobre iconos desplazados (la zona de clic sigue en la posición original del botón), y desactivar `debug-logging`.
+
 ## Registro
 
 - Rama: `fix/smooth-dock-magnification`.
 - Base: copia instalada idéntica a la fuente al comenzar.
-- Estado operativo: seguimiento por `hover` instalado y confirmado visualmente por el usuario; queda pendiente la verificación de Magic Lamp e intellihide.
+- Estado operativo: efecto de onda con capa de clones instalado y confirmado visualmente por el usuario; pendiente la verificación de Magic Lamp, intellihide y clics.

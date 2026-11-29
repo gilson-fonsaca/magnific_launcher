@@ -25,3 +25,40 @@ test('configured scale is bounded and invalid inputs remain finite', () => {
     for (const distance of [NaN, Infinity, -Infinity, -1])
         assert.equal(scaleAtDistance(distance), 1);
 });
+
+import {waveTopEdge} from '../magnification.js';
+
+test('wave edge spans between the corners and passes through every icon peak', () => {
+    const points = waveTopEdge([{x: 30, lift: 4}, {x: 50, lift: 20}, {x: 70, lift: 4}], 0, 100, 30, 10);
+    assert.equal(points[0].x, 10);
+    assert.equal(points.at(-1).x, 90);
+    for (const [x, lift] of [[30, 4], [50, 20], [70, 4]]) {
+        const p = points.find(q => Math.abs(q.x - x) < 1e-9);
+        assert.ok(p, `missing point at ${x}`);
+        assert.ok(Math.abs(p.y - (30 - lift)) < 1e-9);
+    }
+});
+
+test('wave edge is ordered, never dips below the top and has no flat steps around a peak', () => {
+    const points = waveTopEdge([{x: 95, lift: 5}, {x: -20, lift: 8}, {x: 40, lift: -3}, {x: NaN, lift: 4},
+        {x: 55, lift: 18}], 0, 100, 30, 10);
+    for (let i = 1; i < points.length; i++) assert.ok(points[i].x > points[i - 1].x);
+    for (const p of points) {
+        assert.ok(p.x >= 10 && p.x <= 90);
+        assert.ok(p.y <= 30 && p.y >= 30 - 18);
+    }
+    // Strictly rising on the way up to the peak (no staircase plateaus).
+    const rising = points.filter(p => p.x > 41 && p.x < 54);
+    for (let i = 1; i < rising.length; i++) assert.ok(rising[i].y < rising[i - 1].y);
+});
+
+test('the corners rise with an icon at the end of the dock', () => {
+    const points = waveTopEdge([{x: 15, lift: 12}, {x: 50, lift: 2}], 0, 100, 30, 10);
+    assert.equal(points[0].y, 18);
+    assert.equal(points.at(-1).y, 28);
+});
+
+test('wave edge without room or peaks is a flat line', () => {
+    assert.deepEqual(waveTopEdge([], 0, 100, 30, 10), [{x: 10, y: 30}, {x: 90, y: 30}]);
+    assert.deepEqual(waveTopEdge([{x: 5, lift: 9}], 0, 10, 30, 10), [{x: 0, y: 30}, {x: 10, y: 30}]);
+});
