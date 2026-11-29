@@ -4,7 +4,7 @@ import {scaleAtDistance} from '../magnification.js';
 
 test('scale is maximal at the pointer and returns to one outside the influence radius', () => {
     assert.equal(scaleAtDistance(0), 1.3);
-    assert.equal(scaleAtDistance(1.7), 1);
+    assert.equal(scaleAtDistance(2.5), 1);
     assert.equal(scaleAtDistance(4), 1);
 });
 
@@ -61,4 +61,42 @@ test('the corners rise with an icon at the end of the dock', () => {
 test('wave edge without room or peaks is a flat line', () => {
     assert.deepEqual(waveTopEdge([], 0, 100, 30, 10), [{x: 10, y: 30}, {x: 90, y: 30}]);
     assert.deepEqual(waveTopEdge([{x: 5, lift: 9}], 0, 10, 30, 10), [{x: 0, y: 30}, {x: 10, y: 30}]);
+});
+
+import {spreadOffsets} from '../magnification.js';
+
+const row = extras => extras.map((extra, i) => ({x: i * 50, width: 50, extra}));
+
+test('spread keeps the point under the anchor fixed', () => {
+    const items = row([0, 6, 15, 6, 0]);
+    // Anchor at the centre of the middle icon: it does not move, its
+    // neighbours move away by half of their own and its extra width.
+    const {offsets, before, after} = spreadOffsets(items, 125);
+    assert.equal(offsets[2], 0);
+    assert.equal(offsets[1], -(6 / 2 + 15 / 2));
+    assert.equal(offsets[3], 15 / 2 + 6 / 2);
+    assert.equal(before + after, 27);
+    assert.equal(before, 6 + 7.5);
+});
+
+test('spread at the first icon pushes everything else to the right', () => {
+    const items = row([15, 6, 0, 0]);
+    const {offsets, before, after} = spreadOffsets(items, 25);
+    assert.equal(offsets[0], 0);
+    assert.ok(offsets[1] > 0 && offsets[3] >= offsets[1]);
+    assert.equal(before, 7.5);
+    assert.equal(after, 13.5);
+});
+
+test('spread is continuous as the anchor moves and centres without an anchor', () => {
+    const items = row([3, 9, 15, 9, 3]);
+    let previous = spreadOffsets(items, 0).offsets;
+    for (let a = 1; a <= 250; a++) {
+        const current = spreadOffsets(items, a).offsets;
+        current.forEach((o, i) => assert.ok(Math.abs(o - previous[i]) <= 0.31));
+        previous = current;
+    }
+    const centred = spreadOffsets(items, NaN);
+    assert.equal(centred.before, centred.after);
+    assert.equal(spreadOffsets(items, 125).offsetAt(125), 0);
 });

@@ -149,10 +149,12 @@ Or use the **GNOME Extensions** app and click the settings gear next to *Magnifi
 | Setting | Default | Range | Description |
 |---|---|---|---|
 | **Maximum scale** | `1.30` | 1.00 – 1.60 | Maximum visual scale, relative to the original icon size. |
-| **Neighbour influence** | `1.70` icon widths | 0.50 – 4.00 | Distance around the pointer over which neighbouring icons receive a smooth increase. |
-| **Neighbour falloff** | `2` | 1 – 4 | Higher values concentrate magnification closer to the pointer. |
+| **Neighbour influence** | `2.50` icon widths | 0.50 – 4.00 | Distance around the pointer over which neighbouring icons receive a smooth increase. |
+| **Neighbour falloff** | `1` | 1 – 4 | Higher values concentrate magnification closer to the pointer. |
 
-Scale follows the pointer continuously. A smooth curve maps each icon's normalized distance from the pointer to the configured maximum. Separators and buttons without an icon graphic are excluded.
+Scale follows the pointer continuously. A smooth curve maps each icon's horizontal distance from the pointer to the configured maximum, so neighbouring icons form a wave. Icons move apart to make room, anchored at the pointer, so the icon under the pointer is always the one you click. The "show apps" button takes part in the wave; separators move with their neighbours.
+
+On a bottom Ubuntu Dock / Dash to Dock the dock itself is never resized: while the pointer is over it, the icons are shown through live clones in an overlay just below the dock, with a wave-shaped background that matches the dock's colour, border and corners. This keeps Desktop Icons (e.g. the trash) and intellihide unaffected.
 
 ```
 center        = 1.30
@@ -190,13 +192,12 @@ outside range = 1.00
 
 ### Icons snap to size instead of animating smoothly
 
-Make sure hardware acceleration is working. On VMs or software renderers, Clutter animations may be choppy. Try lowering the **Animation duration** to `60 ms` in the preferences.
+Make sure hardware acceleration is working. On VMs or software renderers, Clutter animations may be choppy. Try lowering the **Transition duration** to `60 ms` in the preferences.
 
 ### Icons look blurry when zoomed
 
-- Keep **Zoom amount** between 6–16 px. Larger values amplify the blur inherent to upscaling pre-rendered icon textures.
-- Enable **Sharp scaling** in the preferences for pixel-sharp edges (best with flat/solid icon themes).
-- Both options are in **Preferences → Magnification**.
+- Keep **Maximum scale** at or below `1.30`. Larger values amplify the blur inherent to upscaling pre-rendered icon textures.
+- Alternatively, increase the dock's own icon size so less upscaling is needed.
 
 ### Icons shift position when zoomed
 

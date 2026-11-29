@@ -80,7 +80,10 @@ A pedido del usuario se pasó de ampliar iconos aislados a un efecto de onda tip
 
 Desarrollo: con `global.context.unsafe_mode = true` es posible recargar el código sin cerrar sesión importando una copia con URL distinta y sustituyendo la instancia de la extensión (solo para desarrollo).
 
-Pendiente: confirmar en uso normal Magic Lamp, intellihide y clics sobre iconos desplazados (la zona de clic sigue en la posición original del botón), y desactivar `debug-logging`.
+- **Clics y etiquetas:** los botones reales (invisibles) se desplazan con `translation_x` lo mismo que su clon, para que el clic y la etiqueta caigan sobre el icono dibujado; la traslación no cambia la asignación del dock. Se probó anclar la onda en el puntero (como macOS), pero hacía que los iconos de los extremos se deslizaran al recorrer el dock y el usuario lo percibió como temblor; se volvió a la onda centrada.
+- **Revisión de código:** se corrigieron escalas originales releídas durante el efecto, posiciones de iconos desactualizadas tras añadir/quitar o redimensionar, actores destruidos tocados tras cerrar una aplicación, pivote según el lado del dock, orientación con `orientation`, `track_hover` para el dash de GNOME y Dash to Panel, y el README.
+
+Pendiente: confirmar en uso normal Magic Lamp, intellihide y clics en los extremos tras un inicio de sesión normal, y desactivar `debug-logging`.
 
 ## Registro
 

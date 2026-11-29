@@ -4,11 +4,11 @@ const MIN_SCALE = 1;
 const MAX_SCALE = 1.6;
 
 /** Continuous, bounded icon scale for a normalized pointer distance. */
-export function scaleAtDistance(distance, maxScale = 1.3, radius = 1.7, curvePower = 2) {
+export function scaleAtDistance(distance, maxScale = 1.3, radius = 2.5, curvePower = 1) {
     if (!Number.isFinite(distance) || distance < 0) return MIN_SCALE;
     const maximum = Number.isFinite(maxScale) ? Math.max(MIN_SCALE, Math.min(MAX_SCALE, maxScale)) : 1.3;
-    const influence = Number.isFinite(radius) ? Math.max(0.5, Math.min(4, radius)) : 1.7;
-    const curve = Number.isFinite(curvePower) ? Math.max(1, Math.min(4, Math.round(curvePower))) : 2;
+    const influence = Number.isFinite(radius) ? Math.max(0.5, Math.min(4, radius)) : 2.5;
+    const curve = Number.isFinite(curvePower) ? Math.max(1, Math.min(4, Math.round(curvePower))) : 1;
     const t = Math.max(0, Math.min(1, 1 - distance / influence));
     const smooth = t * t * (3 - 2 * t);
     return Math.max(MIN_SCALE, Math.min(maximum,
@@ -89,4 +89,38 @@ export function waveTopEdge(peaks, left, right, top, radius = 0, step = 2) {
         }
     }
     return points;
+}
+
+/**
+ * Sideways offsets that make room for magnified icons, anchored at `anchor`.
+ *
+ * `items` are {x, width, extra} in row order, where `extra` is the width an
+ * icon gained. The point of the row under `anchor` (usually the pointer)
+ * does not move: icons before it move back, icons after it move forward, so
+ * the icon drawn under the pointer is always the one that receives clicks.
+ * Returns each item's offset, how far the row extends past each end, and
+ * `offsetAt(position)` for anything else in the row (e.g. separators).
+ */
+export function spreadOffsets(items, anchor) {
+    const list = Array.isArray(items) ? items : [];
+    const covered = position => list.reduce((sum, item) => {
+        const width = Math.max(1, item.width);
+        const fraction = Math.max(0, Math.min(1, (position - item.x) / width));
+        return sum + Math.max(0, item.extra) * fraction;
+    }, 0);
+    const total = list.reduce((sum, item) => sum + Math.max(0, item.extra), 0);
+    const pivot = Number.isFinite(anchor) ? covered(anchor) : total / 2;
+    let before = 0;
+    const offsets = list.map(item => {
+        const extra = Math.max(0, item.extra);
+        const offset = before + extra / 2 - pivot;
+        before += extra;
+        return offset;
+    });
+    return {
+        offsets,
+        before: pivot,
+        after: total - pivot,
+        offsetAt: position => covered(position) - pivot,
+    };
 }

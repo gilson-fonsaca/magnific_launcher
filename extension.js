@@ -6,7 +6,7 @@ import GLib from 'gi://GLib';
 import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {scaleAtDistance, waveTopEdge} from './magnification.js';
+import {scaleAtDistance, spreadOffsets, waveTopEdge} from './magnification.js';
 
 const UUIDS = ['ubuntu-dock@ubuntu.com', 'dash-to-dock@micxgx.gmail.com'];
 const MIN_SCALE = 1.0;
@@ -239,6 +239,16 @@ class DockMagnifier {
         _watchDestroy(this._iconsActor);
         for (const actor of [this._dockActor, this._backgroundActor])
             if (_alive(actor)) _watchDestroy(actor);
+        // St only maintains `hover` when track_hover is on. Ubuntu Dock sets
+        // it; the GNOME dash and Dash to Panel boxes do not.
+        this._originalTrackHover = undefined;
+        try {
+            if (!this.eventActor.track_hover) {
+                this._originalTrackHover = false;
+                this.eventActor.track_hover = true;
+            }
+        } catch (_) {}
+        this._side = this._dockSide();
         this._refreshItems();
         try {
             this._connect(this.eventActor, 'destroy', () => this._onDestroyed());
@@ -293,41 +303,55 @@ class DockMagnifier {
             const height = button.get_height();
             if (![x, y, width, height].every(Number.isFinite) || width < MIN_ICON_SIZE || height < MIN_ICON_SIZE)
                 continue;
+            const known = previous.get(graphic);
             let pivot = [0.5, 0.5];
             try { pivot = graphic.get_pivot_point(); } catch (_) {}
             // Running-window indicators live next to the graphic in the app
             // icon's container; shift that container so they move with it.
             const shiftActor = _shiftActorFor(button, graphic);
             if (shiftActor !== graphic) _watchDestroy(shiftActor);
-            const known = previous.get(graphic);
+            // Keep the originals of icons already known: while the effect is
+            // active their current scale and pivot are ours, not the dock's.
             items.push({button, actor: graphic, x, y, width, height,
-                baseWidth: graphic.get_width(), baseHeight: graphic.get_height(),
-                originalScaleX: graphic.scale_x, originalScaleY: graphic.scale_y,
-                originalTranslationX: known?.originalTranslationX ?? graphic.translation_x,
+                originalButtonTranslationX: known?.originalButtonTranslationX ?? button.translation_x,
+                baseWidth: known?.baseWidth ?? graphic.get_width(),
+                baseHeight: known?.baseHeight ?? graphic.get_height(),
+                originalScaleX: known?.originalScaleX ?? graphic.scale_x,
+                originalScaleY: known?.originalScaleY ?? graphic.scale_y,
                 shiftActor,
-                originalPivot: pivot, target: 1,
+                originalPivot: known?.originalPivot ?? pivot,
+                target: known?.target ?? 1,
                 scale: known?.scale ?? 1});
             previous.delete(graphic);
-        }
-        for (const [actor, item] of previous) {
-            _resetGraphic(actor, item);
-            _unwatchDestroy(actor);
-            if (item.shiftActor !== actor && !items.some(i => i.shiftActor === item.shiftActor))
-                _unwatchDestroy(item.shiftActor);
-            if (!items.some(i => i.button === item.button)) _unwatchDestroy(item.button);
         }
         const showAppsItem = this._showAppsItem(previous);
         if (showAppsItem) {
             items.push(showAppsItem);
             previous.delete(showAppsItem.actor);
         }
+        for (const [actor, item] of previous) {
+            // Drop the clone and restore opacity before unwatching, so a
+            // removed icon is never touched after the dock destroys it.
+            if (item.shiftActor && !items.some(i => i.shiftActor === item.shiftActor))
+                this._dropClone(item.shiftActor);
+            _resetGraphic(actor, item);
+            _translateButton(item, 0);
+            _unwatchDestroy(actor);
+            if (item.shiftActor !== actor && !items.some(i => i.shiftActor === item.shiftActor))
+                _unwatchDestroy(item.shiftActor);
+            if (!items.some(i => i.button === item.button)) _unwatchDestroy(item.button);
+        }
         items.sort((a, b) => a.x - b.x);
         for (const old of previousSpacers) {
             if (spacers.some(spacer => spacer.actor === old.actor)) continue;
+            this._dropClone(old.actor);
             if (!items.some(item => item.button === old.actor)) _unwatchDestroy(old.actor);
         }
         this._spacers = spacers;
         this._items = items;
+        // New items start at rest; recompute targets on the next frame even
+        // if the pointer has not moved.
+        this._lastPointer = null;
         this._log(`cached ${items.length} graphic icons`);
         if (items.length === 0) {
             const sample = this._iconsActor.get_children().slice(0, 4).map(container => {
@@ -361,11 +385,13 @@ class DockMagnifier {
             _watchDestroy(showApps);
             _watchDestroy(graphic);
             return {button: showApps, actor: graphic, shiftActor: showApps, isShowApps: true,
+                originalButtonTranslationX: known?.originalButtonTranslationX ?? showApps.translation_x,
                 x, y, width: showApps.get_width(), height: showApps.get_height(),
-                baseWidth: graphic.get_width(), baseHeight: graphic.get_height(),
+                baseWidth: known?.baseWidth ?? graphic.get_width(),
+                baseHeight: known?.baseHeight ?? graphic.get_height(),
                 originalScaleX: known?.originalScaleX ?? graphic.scale_x,
                 originalScaleY: known?.originalScaleY ?? graphic.scale_y,
-                originalPivot: known?.originalPivot ?? pivot, target: 1,
+                originalPivot: known?.originalPivot ?? pivot, target: known?.target ?? 1,
                 scale: known?.scale ?? 1};
         } catch (_) {
             return null;
@@ -377,30 +403,77 @@ class DockMagnifier {
         const [ax, ay] = showApps.get_transformed_position();
         const [bx, by] = this._iconsActor.get_transformed_position();
         if (![ax, ay, bx, by].every(Number.isFinite)) throw new Error('not laid out');
-        return [ax - bx, ay - by];
+        // Exclude our own translation of the button (used for hit-testing),
+        // otherwise its position would feed back into the spread.
+        const item = this._items?.find(i => i.button === showApps);
+        const own = item ? showApps.translation_x - (item.originalButtonTranslationX ?? 0) : 0;
+        return [ax - bx - own, ay - by];
     }
 
-    _updateShowAppsItem() {
-        const item = this._items.find(i => i.isShowApps);
-        if (!item) {
+    // Layout positions change after icons are added (they animate in) or
+    // resized, without child-added/removed; re-read them every frame.
+    _updateItemGeometry() {
+        let moved = false;
+        for (const item of this._items) {
+            if (!_alive(item.button)) continue;
+            try {
+                let x, y;
+                if (item.isShowApps) [x, y] = this._showAppsOffset(item.button);
+                else [x, y] = item.button.get_position();
+                const width = item.button.get_width();
+                const height = item.button.get_height();
+                if (![x, y, width, height].every(Number.isFinite)) continue;
+                if (x !== item.x || y !== item.y || width !== item.width || height !== item.height) {
+                    Object.assign(item, {x, y, width, height});
+                    moved = true;
+                }
+            } catch (_) {}
+        }
+        for (const spacer of this._spacers ?? []) {
+            if (!_alive(spacer.actor)) continue;
+            try {
+                spacer.x = spacer.actor.get_x();
+                spacer.width = spacer.actor.get_width();
+            } catch (_) {}
+        }
+        if (!this._items.some(i => i.isShowApps)) {
             // Not laid out when the items were cached; add it once it is.
             const added = this._showAppsItem();
             if (added) {
                 this._items.push(added);
-                this._items.sort((a, b) => a.x - b.x);
+                moved = true;
             }
-            return;
         }
-        if (!_alive(item.button)) return;
-        try {
-            [item.x, item.y] = this._showAppsOffset(item.button);
-            item.width = item.button.get_width();
-            item.height = item.button.get_height();
-        } catch (_) {}
+        if (moved) {
+            this._items.sort((a, b) => a.x - b.x);
+            this._lastPointer = null;
+        }
     }
 
     _isHorizontal() {
-        try { return !this._iconsActor.get_layout_manager?.()?.vertical && !this._iconsActor.vertical; } catch (_) { return true; }
+        try {
+            const box = this._iconsActor;
+            const layout = box.get_layout_manager?.();
+            // `orientation` replaces the deprecated `vertical` (GNOME 48+).
+            for (const source of [box, layout]) {
+                const orientation = source?.orientation;
+                if (orientation !== undefined && orientation !== null)
+                    return orientation !== Clutter.Orientation.VERTICAL;
+            }
+            return !layout?.vertical && !box.vertical;
+        } catch (_) {
+            return true;
+        }
+    }
+
+    // Screen edge the dock is attached to, so icons grow away from it.
+    _dockSide() {
+        try {
+            const classes = (this._dockActor?.get_style_class_name?.() ?? '').split(/\s+/);
+            for (const side of ['bottom', 'top', 'left', 'right'])
+                if (classes.includes(side)) return side;
+        } catch (_) {}
+        return this._isHorizontal() ? 'bottom' : 'left';
     }
 
     _computeTargets(stageX, stageY) {
@@ -466,7 +539,7 @@ class DockMagnifier {
         const dt = this._lastTick ? Math.min(100, (now - this._lastTick) / 1000) : 16;
         this._lastTick = now;
         const hovered = this.eventActor.hover;
-        this._updateShowAppsItem();
+        this._updateItemGeometry();
 
         if (hovered) {
             const [x, y] = global.get_pointer();
@@ -491,6 +564,7 @@ class DockMagnifier {
             if (Math.abs(item.target - item.scale) < 0.001) item.scale = item.target;
             else settled = false;
         }
+
         this._applyFrame();
         if (!hovered && settled) {
             this._resetAll();
@@ -509,20 +583,24 @@ class DockMagnifier {
 
     _applyFrame() {
         const overlay = this._overlayMode() && this._ensureOverlay();
-        const extras = this._items.map(item => overlay ? item.width * (item.scale - 1) : 0);
-        const total = extras.reduce((a, b) => a + b, 0);
+        const spread = spreadOffsets(this._items.map(item => ({
+            x: item.x, width: item.width, extra: overlay ? item.width * (item.scale - 1) : 0,
+        })), NaN);
         const used = new Set();
-        let before = 0;
         this._items.forEach((item, index) => {
             // Neighbours are pushed apart by the extra width of every icon on
             // their side; the whole row stays centred on the dock.
-            const shift = before + extras[index] / 2 - total / 2;
-            before += extras[index];
+            const shift = spread.offsets[index];
             item.shift = shift;
-            _applyGraphic(item, item.scale);
+            _applyGraphic(item, item.scale, this._side);
             this._applyOverlays(item);
             if (overlay) {
-                const placed = this._placeClone(item.shiftActor, shift);
+                // Move the (invisible) real button too, so clicks and tooltips
+                // land on the icon that is drawn. Translation does not change
+                // the dock's allocation, so Desktop Icons/intellihide are
+                // unaffected. The clone then sits at the source's position.
+                _translateButton(item, shift);
+                const placed = this._placeClone(item.shiftActor, 0);
                 if (placed) {
                     used.add(item.shiftActor);
                     item.cloneX = placed[0];
@@ -531,20 +609,15 @@ class DockMagnifier {
         });
         if (!overlay) return;
         for (const spacer of this._spacers ?? []) {
-            // A separator moves by the extra width of every icon before it.
-            const centre = spacer.x + spacer.width / 2;
-            let extraBefore = 0;
-            this._items.forEach((item, index) => {
-                if (item.x + item.width / 2 < centre) extraBefore += extras[index];
-            });
-            if (this._placeClone(spacer.actor, extraBefore - total / 2)) used.add(spacer.actor);
+            const shift = spread.offsetAt(spacer.x + spacer.width / 2);
+            if (this._placeClone(spacer.actor, shift)) used.add(spacer.actor);
         }
         // Drop clones whose source left the dock.
         for (const source of [...this._clones.keys()]) {
             if (!used.has(source)) this._dropClone(source);
         }
         this._hide(this._backgroundActor);
-        this._updateWave(total);
+        this._updateWave(spread.before, spread.after);
     }
 
     _ensureOverlay() {
@@ -611,7 +684,8 @@ class DockMagnifier {
             const [sx, sy] = source.get_transformed_position();
             const [ox, oy] = this._overlayOrigin();
             const [width, height] = source.get_size();
-            const x = Math.round(sx - ox + shift);
+            // Sub-pixel x: rounding made clones step by whole pixels.
+            const x = sx - ox + shift;
             clone.set_position(x, Math.round(sy - oy));
             clone.set_size(width, height);
             this._hide(source);
@@ -653,7 +727,7 @@ class DockMagnifier {
     // Computes, outside the paint cycle, everything the wave repaint needs.
     // The repaint handler must not query actors: queries that force a
     // relayout while the drawing area's buffer is mapped crashed GNOME Shell.
-    _updateWave(total) {
+    _updateWave(before, after) {
         const area = this._waveArea;
         const background = this._backgroundActor;
         if (!_alive(area) || !_alive(background)) return;
@@ -671,7 +745,8 @@ class DockMagnifier {
                 const radius = _bounded(this._settings.get_double('influence-radius'), 0.5, 4.0, 2.5);
                 const maxWidth = Math.max(0, ...this._items.map(item => item.width));
                 const maxHeight = Math.max(0, ...this._items.map(item => item.baseHeight * (item.originalScaleY ?? 1)));
-                this._waveMarginX = Math.ceil(maxWidth * (maxScale - 1) * (radius + 1)) + 8;
+                // The whole spread can fall on one side when anchored at an end.
+                this._waveMarginX = Math.ceil(maxWidth * (maxScale - 1) * (2 * radius + 1)) + 8;
                 this._waveMarginY = Math.ceil(maxHeight * (maxScale - 1)) + 8;
                 area.set_size(Math.ceil(bw) + 2 * this._waveMarginX, Math.ceil(bh) + this._waveMarginY);
                 this._waveSized = true;
@@ -683,8 +758,8 @@ class DockMagnifier {
             const node = background.get_theme_node();
             const border = Math.max(0, node.get_border_width(St.Side.TOP));
             const inset = border / 2;
-            const left = bx - ax - total / 2 + inset;
-            const right = bx - ax + bw + total / 2 - inset;
+            const left = bx - ax - before + inset;
+            const right = bx - ax + bw + after - inset;
             const top = by - ay + inset;
             const bottom = by - ay + bh - inset;
             if (right - left < 1 || bottom - top < 1) {
@@ -720,8 +795,10 @@ class DockMagnifier {
     _resetAll() {
         this._resetOverlays();
         for (const item of this._items) {
+            _translateButton(item, 0);
             item.scale = item.target = 1;
             item.cloneX = undefined;
+            item.shift = 0;
             _resetGraphic(item.actor, item);
         }
         for (const source of [...this._clones.keys()]) this._dropClone(source);
@@ -800,9 +877,10 @@ class DockMagnifier {
         const graphic = item.actor;
         const factor = _bounded(item.scale, MIN_SCALE, MAX_SCALE_LIMIT, MIN_SCALE);
         try {
-            // Pivot of the scaled graphic (bottom centre), in container space.
-            const pivotX = graphic.get_x() + graphic.get_width() / 2;
-            const pivotY = graphic.get_y() + graphic.get_height();
+            // Pivot of the scaled graphic, in container space.
+            const [px, py] = _pivotForSide(this._side);
+            const pivotX = graphic.get_x() + graphic.get_width() * px;
+            const pivotY = graphic.get_y() + graphic.get_height() * py;
             for (const {actor, kind} of overlays) {
                 if (!this._touchedOverlays.has(actor)) {
                     let pivot = [0.5, 0.5];
@@ -871,6 +949,10 @@ class DockMagnifier {
     detach() {
         this._stopTracking();
         this._resetAll();
+        if (this._originalTrackHover !== undefined && _alive(this.eventActor)) {
+            try { this.eventActor.track_hover = this._originalTrackHover; } catch (_) {}
+        }
+        this._originalTrackHover = undefined;
         _unwatchDestroy(this._backgroundActor);
         _unwatchDestroy(this._dockActor);
         for (const item of this._items) {
@@ -943,12 +1025,31 @@ function _boundedInt(value, min, max, fallback) {
     return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback;
 }
 
-function _applyGraphic(item, scale) {
+function _translateButton(item, shift) {
+    if (!_alive(item?.button)) return;
+    try {
+        const value = (item.originalButtonTranslationX ?? 0) + shift;
+        if (item.button.translation_x !== value) item.button.translation_x = value;
+    } catch (_) {}
+}
+
+// Icons grow away from the screen edge the dock is attached to.
+function _pivotForSide(side) {
+    switch (side) {
+    case 'top': return [0.5, 0.0];
+    case 'left': return [0.0, 0.5];
+    case 'right': return [1.0, 0.5];
+    default: return [0.5, 1.0];
+    }
+}
+
+function _applyGraphic(item, scale, side = 'bottom') {
     const actor = item.actor;
     if (!_alive(actor)) return;
     const factor = _bounded(scale, MIN_SCALE, MAX_SCALE_LIMIT, MIN_SCALE);
     try {
-        actor.set_pivot_point(0.5, 1.0);
+        const [px, py] = _pivotForSide(side);
+        actor.set_pivot_point(px, py);
         actor.set_scale((item.originalScaleX ?? 1) * factor, (item.originalScaleY ?? 1) * factor);
     } catch (_) {}
 }
