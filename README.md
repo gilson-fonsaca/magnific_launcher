@@ -2,7 +2,7 @@
 
 A GNOME Shell extension that adds a **macOS-style magnification wave effect** to dock icons when the mouse hovers over them.
 
-The hovered icon grows by a configurable number of pixels and neighbouring icons scale down progressively, creating the familiar ripple effect from the macOS dock — all without touching the dock's CSS or layout.
+Icons scale continuously according to their distance from the pointer, creating a smooth macOS-style wave without changing dock layout or CSS.
 
 ---
 
@@ -35,6 +35,7 @@ If this extension helps you, consider buying me a coffee:
 | 47          | ✓         |
 | 48          | ✓         |
 | 49          | ✓         |
+| 50          | ✓         |
 
 ---
 
@@ -147,24 +148,25 @@ Or use the **GNOME Extensions** app and click the settings gear next to *Magnifi
 
 | Setting | Default | Range | Description |
 |---|---|---|---|
-| **Zoom amount** | `8` px | 2 – 64 px | Extra pixels added to the hovered icon's size. Scale is computed as `(iconSize + zoomPixels) / iconSize`, so the visual growth is always the same absolute pixel amount. |
-| **Neighbour step** | `0.10` | 0.00 – 0.50 | Scale reduction applied per ring of icons around the hovered icon. `0.00` = all visible icons zoom equally (flat); `0.50` = only the immediate neighbours receive any zoom (narrow wave). |
-| **Sharp scaling** | off | on / off | Use nearest-neighbour filter instead of bilinear. Produces crisp pixel edges but may look jagged at non-integer zoom levels. Recommended for flat/solid icon themes. |
+| **Maximum scale** | `1.30` | 1.00 – 1.60 | Maximum visual scale, relative to the original icon size. |
+| **Neighbour influence** | `1.70` icon widths | 0.50 – 4.00 | Distance around the pointer over which neighbouring icons receive a smooth increase. |
+| **Neighbour falloff** | `2` | 1 – 4 | Higher values concentrate magnification closer to the pointer. |
 
-**How the wave is calculated** (example: 48 px icons, zoom = 8 px, step = 0.10):
+Scale follows the pointer continuously. A smooth curve maps each icon's normalized distance from the pointer to the configured maximum. Separators and buttons without an icon graphic are excluded.
 
 ```
-hoveredScale  = (48 + 8) / 48 = 1.167
-distance 1    = 1.167 − 0.10  = 1.07
-distance 2    = 1.167 − 0.20  = 0.97 → clamped to 1.0  (no zoom)
+center        = 1.30
+nearby icon   = smooth intermediate scale
+outside range = 1.00
 ```
 
 ### Animation
 
 | Setting | Default | Range | Description |
 |---|---|---|---|
-| **Animation duration** | `120` ms | 50 – 500 ms | Duration of the zoom-in / zoom-out ease animation. |
-| **Restore delay** | `40` ms | 0 – 200 ms | Delay before icons return to normal size after the pointer leaves the dock. Prevents flickering on quick pointer passes. |
+| **Transition duration** | `150` ms | 0 – 1000 ms | How quickly icons follow the pointer. |
+| **Restoration duration** | `150` ms | 0 – 1000 ms | How quickly icons return to their original size. |
+| **Diagnostic logging** | off | on / off | Log dock attachment and icon discovery to the GNOME Shell journal. |
 
 ---
 
@@ -218,9 +220,12 @@ GNOME Shell extension APIs can change between major versions. Check the `shell-v
 magnific_launcher/
 ├── metadata.json        Extension manifest (uuid, shell-version, settings-schema)
 ├── extension.js         Main extension logic (ES module, GNOME Shell 47+)
+├── magnification.js     Pure bounded magnification curve
 ├── prefs.js             Preferences UI (libadwaita, GNOME Shell 47+)
 ├── schemas/
 │   └── org.gnome.shell.extensions.magnific-launcher.gschema.xml
+├── tests/
+│   └── magnification.test.mjs
 ├── install.sh           Install & compile schema script
 ├── uninstall.sh         Uninstall script
 └── README.md            This file

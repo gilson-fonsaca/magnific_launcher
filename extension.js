@@ -1,484 +1,436 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Gilson Fonseca
 
-/**
- * Magnific Launcher — GNOME Shell Extension
- *
- * Adds a macOS-style magnification wave effect to dock icons on hover.
- * Compatible with Ubuntu Dock, Dash to Dock, Dash to Panel, and the default GNOME dash.
- *
- * GNOME Shell 47+
- */
-
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
-import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {scaleAtDistance} from './magnification.js';
 
-// ─── Settings ─────────────────────────────────────────────────────────────────
+const UUIDS = ['ubuntu-dock@ubuntu.com', 'dash-to-dock@micxgx.gmail.com'];
+const MIN_SCALE = 1.0;
+const MAX_SCALE_LIMIT = 1.6;
+const MIN_ICON_SIZE = 8;
+const MAX_ICON_SIZE = 512;
 
-/**
- * Module-level GSettings instance. Set in enable(), cleared in disable().
- * All helper functions read from this object at call time so changes take
- * effect immediately without restarting the extension.
- *
- * Keys:
- *   zoom-pixels    (int)    – extra pixels to add to the hovered icon
- *   anim-duration  (int)    – animation duration in ms
- *   restore-delay  (int)    – delay before restoring icons in ms
- *
- * The scale of the hovered icon is computed at runtime:
- *   hoveredScale = (iconSize + zoomPixels) / iconSize
- * Neighbour rings each subtract 0.10 from the hovered scale,
- * clamped to a minimum of 1.0.
- */
-let _settings = null;
+// GJS does not throw when a disposed actor is accessed; it only logs a
+// critical. Track destruction explicitly so we never touch dead actors.
+const _destroyedActors = new WeakSet();
+const _watchedActors = new WeakMap();
 
-// ─── Main extension class ─────────────────────────────────────────────────────
+function _watchDestroy(actor) {
+    if (!actor || _watchedActors.has(actor) || _destroyedActors.has(actor)) return;
+    try {
+        const id = actor.connect('destroy', () => {
+            _destroyedActors.add(actor);
+            _watchedActors.delete(actor);
+        });
+        _watchedActors.set(actor, id);
+    } catch (_) {}
+}
+
+function _unwatchDestroy(actor) {
+    const id = _watchedActors.get(actor);
+    if (!id) return;
+    _watchedActors.delete(actor);
+    if (!_destroyedActors.has(actor)) {
+        try { actor.disconnect(id); } catch (_) {}
+    }
+}
 
 export default class MagnificLauncher extends Extension {
     enable() {
-        _settings = this.getSettings();
+        this._settings = this.getSettings();
         this._controllers = [];
+        this._attachIdleId = 0;
         this._attachToDocks();
 
-        // Re-attach if the shell layout changes (e.g. a dock extension enables later).
         this._overviewHiddenId = Main.overview.connect('hidden', () => {
-            this._detachAll();
-            this._attachToDocks();
+            this._scheduleAttach();
         });
+        this._monitorChangedId = Main.layoutManager.connect('monitors-changed', () => {
+            this._scheduleAttach();
+        });
+        this._extensionChangedId = Main.extensionManager.connect('extension-state-changed',
+            (_manager, extension) => {
+                if (UUIDS.includes(extension.uuid))
+                    this._scheduleAttach();
+            });
     }
 
     disable() {
-        if (this._overviewHiddenId) {
-            Main.overview.disconnect(this._overviewHiddenId);
-            this._overviewHiddenId = null;
+        for (const [object, id] of [
+            [Main.overview, this._overviewHiddenId],
+            [Main.layoutManager, this._monitorChangedId],
+            [Main.extensionManager, this._extensionChangedId],
+        ]) {
+            if (id) {
+                try { object.disconnect(id); } catch (_) {}
+            }
+        }
+        this._overviewHiddenId = this._monitorChangedId = this._extensionChangedId = 0;
+        if (this._attachIdleId) {
+            GLib.source_remove(this._attachIdleId);
+            this._attachIdleId = 0;
         }
         this._detachAll();
-        _settings = null;
+        this._settings = null;
     }
 
-    /** Attempt to attach magnification to every detected dock. */
-    _attachToDocks() {
-        const docks = _findDashContainers();
-        for (const {eventActor, iconsActor} of docks) {
-            if (!eventActor || this._controllers.some(c => c.eventActor === eventActor)) continue;
-            const ctrl = new DockMagnifier(eventActor, iconsActor);
-            ctrl.attach();
-            this._controllers.push(ctrl);
-        }
-    }
-
-    _detachAll() {
-        for (const ctrl of this._controllers) {
-            ctrl.detach();
-        }
-        this._controllers = [];
-    }
-}
-
-// ─── Dock discovery ───────────────────────────────────────────────────────────
-
-/**
- * Returns an array of Clutter.Actor containers whose direct children are
- * the individual app icon actors in the active dock(s).
- *
- * Returns an array of {eventActor, iconsActor} descriptors.
- *
- *   eventActor  — the reactive Clutter.Actor to connect pointer events to.
- *   iconsActor  — the Clutter.Actor whose direct children are the icon buttons.
- *
- * Detection order:
- *  1. Ubuntu Dock  (ubuntu-dock@ubuntu.com)
- *  2. Dash to Dock (dash-to-dock@micxgx.gmail.com)
- *  3. Dash to Panel
- *  4. Default GNOME dash
- *
- * Ubuntu Dock exports `dockManager` as a module-level variable (not on stateObj),
- * so it cannot be reached via the extension manager API. Instead, we walk
- * Main.layoutManager._trackedActors — every DockedDash is registered as chrome.
- *
- * Ubuntu Dock / Dash to Dock internal layout (per monitor):
- *
- *   DockedDash (chrome, St.Widget)
- *    └── _slider (DashSlideContainer)
- *          └── _box  (St.BoxLayout, reactive:true)  ← eventActor
- *                └── dash (DockDash, St.Widget)
- *                      └── _dashContainer → _scrollView → _boxContainer
- *                            └── _box (St.BoxLayout)   ← iconsActor
- */
-function _findDashContainers() {
-    const results = [];
-
-    // ── Helper shared by Ubuntu Dock and Dash to Dock ─────────────────────────
-    // Both use the same DockedDash architecture.
-    function _pushFromDockedDashes(docks) {
-        for (const dock of docks) {
-            // eventActor: DockedDash._box  (reactive: true, track_hover: true)
-            const eventActor = dock._box;
-            // iconsActor: DockDash._box  (direct parent of icon items)
-            const iconsActor = dock.dash?._box;
-            if (eventActor && iconsActor) results.push({eventActor, iconsActor});
-        }
-    }
-
-    // ── 1. Ubuntu Dock ────────────────────────────────────────────────────────
-    try {
-        const ubuntuDock = Main.extensionManager?.lookup('ubuntu-dock@ubuntu.com');
-        if (ubuntuDock?.state === 1 /* ENABLED */) {
-            const tracked = Main.layoutManager?._trackedActors ?? [];
-            // Each DockedDash is registered as a chrome entry; it has both ._box
-            // (reactive outer container) and .dash._box (inner icon list).
-            const dockedDashes = tracked
-                .map(e => e.actor)
-                .filter(a => a?._box && a?.dash?._box);
-            _pushFromDockedDashes(dockedDashes);
-        }
-    } catch (_) { /* extension not present or layout not ready */ }
-
-    // ── 2. Dash to Dock ───────────────────────────────────────────────────────
-    if (results.length === 0) {
-        try {
-            const dtd = Main.extensionManager?.lookup('dash-to-dock@micxgx.gmail.com');
-            if (dtd?.state === 1 && dtd.stateObj?.dockManager) {
-                const docks = dtd.stateObj.dockManager._allDocks ?? dtd.stateObj.dockManager.docks ?? [];
-                _pushFromDockedDashes(docks);
-            }
-        } catch (_) { /* extension not present */ }
-    }
-
-    // ── 3. Dash to Panel ──────────────────────────────────────────────────────
-    if (results.length === 0) {
-        try {
-            const dtp = Main.extensionManager?.lookup('dash-to-panel@jderose9.github.com');
-            if (dtp?.state === 1 && dtp.stateObj?.taskbarManager) {
-                const panels = dtp.stateObj.taskbarManager._panels ?? [];
-                for (const p of panels) {
-                    const box = p.taskbar?._box ?? p.taskbar?.actor;
-                    if (box) results.push({eventActor: box, iconsActor: box});
-                }
-            }
-        } catch (_) { /* extension not present */ }
-    }
-
-    // ── 4. Default GNOME dash ─────────────────────────────────────────────────
-    if (results.length === 0) {
-        const box = Main.overview?._overview?._controls?.dash?._box;
-        if (box) results.push({eventActor: box, iconsActor: box});
-    }
-
-    return results;
-}
-
-// ─── Per-dock magnifier controller ───────────────────────────────────────────
-
-class DockMagnifier {
-    /**
-     * @param {Clutter.Actor} eventActor   Reactive actor that receives pointer events.
-     * @param {Clutter.Actor} iconsActor   Actor whose direct children are the icon buttons.
-     *
-     * For Ubuntu Dock / Dash to Dock these are two different actors:
-     *   eventActor  = DockedDash._box  (reactive: true)
-     *   iconsActor  = DockDash._box    (direct parent of icon items)
-     *
-     * For other docks they may be the same actor.
-     */
-    constructor(eventActor, iconsActor) {
-        this.eventActor = eventActor;
-        this._iconsActor = iconsActor ?? eventActor;
-
-        /** @type {Clutter.Actor[]} Cached list of icon children. */
-        this._icons = [];
-
-        /** Index of the currently hovered icon, or -1. */
-        this._hoveredIndex = -1;
-
-        /** GLib source id for the restore-delay timeout. */
-        this._restoreTimeoutId = null;
-
-        /** Signal connection ids keyed by the actor they were connected on. */
-        this._signalIds = [];   // [{actor, id}, …]
-
-        // Connected in attach() so all signals share the same disconnect path.
-    }
-
-    // ── Lifecycle ──────────────────────────────────────────────────────────────
-
-    attach() {
-        if (!_isActorAlive(this.eventActor)) return;
-
-        this._refreshIconCache();
-
-        try {
-            this._connect(this.eventActor, 'destroy', this._onEventActorDestroyed.bind(this));
-            this._connect(this.eventActor, 'enter-event', this._onEnter.bind(this));
-            this._connect(this.eventActor, 'leave-event', this._onLeave.bind(this));
-            this._connect(this.eventActor, 'motion-event', this._onMotion.bind(this));
-        } catch (e) {
-            logError(e, '[MagnificLauncher] Failed to connect pointer events');
-            return;
-        }
-
-        // Refresh icon cache when children change (e.g. apps are pinned/unpinned).
-        for (const sig of ['child-added', 'child-removed']) {
-            try {
-                this._connect(this._iconsActor, sig, this._refreshIconCache.bind(this));
-            } catch (_) {
-                // Signal not available on this container — cache stays static.
-            }
-        }
-    }
-
-    /** Helper: connect a signal and store the id for later disconnect. */
-    _connect(actor, signal, handler) {
-        const id = actor.connect(signal, handler);
-        this._signalIds.push({actor, id});
-        return id;
-    }
-
-    detach() {
-        this._cancelRestoreTimeout();
-
-        // Restore icons before disconnecting so they don't stay enlarged.
-        this._restoreAllImmediate();
-
-        // Disconnect all event signals.
-        for (const {actor, id} of this._signalIds) {
-            if (_isActorAlive(actor)) {
-                try { actor.disconnect(id); } catch (_) {}
-            }
-        }
-        this._signalIds = [];
-        this._icons = [];
-        this._hoveredIndex = -1;
-    }
-
-    /** Called when the event actor is destroyed by the dock itself. */
-    _onEventActorDestroyed() {
-        this._cancelRestoreTimeout();
-        this._signalIds = [];
-        this._icons = [];
-        this._hoveredIndex = -1;
-    }
-
-    // ── Icon cache ─────────────────────────────────────────────────────────────
-
-    _refreshIconCache() {
-        if (!_isActorAlive(this._iconsActor)) return;
-        // Keep only visible children that look like icon buttons.
-        this._icons = this._iconsActor.get_children().filter(child => {
-            return child.visible && child.get_width() > 0;
-        });
-    }
-
-    // ── Event handlers ─────────────────────────────────────────────────────────
-
-    _onEnter(_actor, _event) {
-        this._cancelRestoreTimeout();
-    }
-
-    _onLeave(_actor, _event) {
-        // Small delay so quick re-entries do not cause a flash.
-        this._scheduleRestore();
-    }
-
-    _onMotion(_actor, event) {
-        if (this._icons.length === 0) return;
-
-        const [pointerX, pointerY] = event.get_coords();
-        const newIndex = this._iconIndexAtPointer(pointerX, pointerY);
-
-        // Only recompute when the hovered icon actually changes.
-        if (newIndex === this._hoveredIndex) return;
-
-        this._hoveredIndex = newIndex;
-
-        if (newIndex === -1) {
-            this._scheduleRestore();
-        } else {
-            this._cancelRestoreTimeout();
-            this._applyMagnification(newIndex);
-        }
-    }
-
-    // ── Hit-testing ────────────────────────────────────────────────────────────
-
-    /**
-     * Returns the index of the icon whose bounding box contains (x, y) in
-     * stage coordinates, or the nearest icon index, or -1 if no icons.
-     */
-    _iconIndexAtPointer(stageX, stageY) {
-        let bestIndex = -1;
-        let bestDist = Infinity;
-
-        for (let i = 0; i < this._icons.length; i++) {
-            const icon = this._icons[i];
-            if (!_isActorAlive(icon) || !icon.visible) continue;
-
-            const [ok, localX, localY] = icon.transform_stage_point(stageX, stageY);
-            if (!ok) continue;
-
-            const w = icon.get_width();
-            const h = icon.get_height();
-
-            // Exact hit.
-            if (localX >= 0 && localX <= w && localY >= 0 && localY <= h) {
-                return i;
-            }
-
-            // Centre-distance fallback for when the pointer is between icons.
-            const cx = w / 2;
-            const cy = h / 2;
-            const dist = Math.hypot(localX - cx, localY - cy);
-            if (dist < bestDist) {
-                bestDist = dist;
-                bestIndex = i;
-            }
-        }
-
-        // Only accept the fallback if the pointer is reasonably close.
-        const PROXIMITY_PX = 64;
-        return bestDist <= PROXIMITY_PX ? bestIndex : -1;
-    }
-
-    // ── Scale application ──────────────────────────────────────────────────────
-
-    /**
-     * Animates each icon to its target scale based on distance from hoveredIdx.
-     *
-     * The hovered icon's scale is derived from its actual pixel size:
-     *   hoveredScale = (iconSize + zoomPixels) / iconSize
-     *
-     * Each neighbour ring is 0.10 smaller than the previous, clamped to 1.0.
-     *
-     * @param {number} hoveredIdx
-     */
-    _applyMagnification(hoveredIdx) {
-        const zoomPx = _settings?.get_int('zoom-pixels') ?? 8;
-        const STEP = _settings?.get_double('neighbour-step') ?? 0.10;
-
-        // Derive the target scale from the hovered icon's current pixel width.
-        const hoveredIcon = this._icons[hoveredIdx];
-        const iconSize = (_isActorAlive(hoveredIcon) && hoveredIcon.get_width() > 0)
-            ? hoveredIcon.get_width()
-            : 48; // safe fallback
-        const hoveredScale = (iconSize + zoomPx) / iconSize;
-
-        for (let i = 0; i < this._icons.length; i++) {
-            const distance = Math.abs(i - hoveredIdx);
-            // Round to 2 decimal places to avoid floating-point drift.
-            const targetScale = distance === 0
-                ? hoveredScale
-                : Math.max(1.0, Math.round((hoveredScale - distance * STEP) * 100) / 100);
-            _animateIconScale(this._icons[i], targetScale, hoveredScale);
-        }
-    }
-
-    // ── Restore ────────────────────────────────────────────────────────────────
-
-    _scheduleRestore() {
-        this._cancelRestoreTimeout();
-        const delay = _settings?.get_int('restore-delay') ?? 40;
-        this._restoreTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
-            this._hoveredIndex = -1;
-            this._restoreAll();
-            this._restoreTimeoutId = null;
+    _scheduleAttach() {
+        if (this._attachIdleId) return;
+        this._attachIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._attachIdleId = 0;
+            this._detachAll();
+            this._attachToDocks();
             return GLib.SOURCE_REMOVE;
         });
     }
 
-    _cancelRestoreTimeout() {
-        if (this._restoreTimeoutId !== null) {
-            GLib.source_remove(this._restoreTimeoutId);
-            this._restoreTimeoutId = null;
+    _attachToDocks() {
+        for (const {eventActor, iconsActor} of _findDashContainers()) {
+            if (!eventActor || this._controllers.some(c => c.eventActor === eventActor)) continue;
+            const controller = new DockMagnifier(eventActor, iconsActor, this._settings,
+                () => this._scheduleAttach());
+            if (controller.attach()) this._controllers.push(controller);
         }
     }
 
-    _restoreAll() {
-        for (const icon of this._icons) {
-            if (_isActorAlive(icon)) _animateIconScale(icon, 1.0, 1.0);
-        }
-    }
-
-    _restoreAllImmediate() {
-        for (const icon of this._icons) {
-            if (!_isActorAlive(icon)) continue;
-            try {
-                icon.set_scale(1.0, 1.0);
-                icon.remove_all_transitions();
-            } catch (_) {}
-        }
+    _detachAll() {
+        for (const controller of this._controllers) controller.detach();
+        this._controllers = [];
     }
 }
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+function _findDashContainers() {
+    const results = [];
+    const tracked = Main.layoutManager?._trackedActors ?? [];
+    const ubuntu = Main.extensionManager?.lookup('ubuntu-dock@ubuntu.com');
+    const dtd = Main.extensionManager?.lookup('dash-to-dock@micxgx.gmail.com');
+    if (ubuntu?.state === 1 || dtd?.state === 1) {
+        for (const {actor} of tracked) {
+            if (actor?._box && actor?.dash?._box)
+                results.push({eventActor: actor._box, iconsActor: actor.dash._box});
+        }
+    }
+    if (!results.length && dtd?.state === 1 && dtd.stateObj?.dockManager) {
+        const docks = dtd.stateObj.dockManager._allDocks ?? dtd.stateObj.dockManager.docks ?? [];
+        for (const dock of docks) {
+            if (dock?._box && dock?.dash?._box)
+                results.push({eventActor: dock._box, iconsActor: dock.dash._box});
+        }
+    }
+    if (!results.length) {
+        const dtp = Main.extensionManager?.lookup('dash-to-panel@jderose9.github.com');
+        if (dtp?.state === 1) {
+            for (const panel of dtp.stateObj?.taskbarManager?._panels ?? []) {
+                const box = panel.taskbar?._box ?? panel.taskbar?.actor;
+                if (box) results.push({eventActor: box, iconsActor: box});
+            }
+        }
+    }
+    if (!results.length) {
+        const box = Main.overview?._overview?._controls?.dash?._box;
+        if (box) results.push({eventActor: box, iconsActor: box});
+    }
+    return results;
+}
 
-/**
- * Returns true if `actor` is a live GObject that has not been disposed.
- * Accessing any property on a disposed Clutter actor throws
- * "impossible to access it", so we probe a cheap property inside a try/catch.
- *
- * @param {Clutter.Actor|null|undefined} actor
- * @returns {boolean}
- */
-function _isActorAlive(actor) {
-    if (actor == null) return false;
-    try {
-        // Probe a cheap read-only property; throws if the GObject is disposed.
-        void actor.visible;
+class DockMagnifier {
+    constructor(eventActor, iconsActor, settings, onDestroyed) {
+        this.eventActor = eventActor;
+        this._iconsActor = iconsActor ?? eventActor;
+        this._settings = settings;
+        this._onDestroyedCallback = onDestroyed;
+        this._items = [];
+        this._connections = [];
+        this._destroyed = false;
+        this._lastMotionEventLogTime = 0;
+        this._lastScaleLogTime = 0;
+        this._trackId = 0;
+        this._lastPointer = null;
+    }
+
+    attach() {
+        if (!_alive(this.eventActor) || !_alive(this._iconsActor)) return false;
+        _watchDestroy(this.eventActor);
+        _watchDestroy(this._iconsActor);
+        this._refreshItems();
+        try {
+            this._connect(this.eventActor, 'destroy', () => this._onDestroyed());
+            // GNOME Shell 50 does not deliver motion-event signals from Ubuntu
+            // Dock's box to us. Its `hover` property (maintained by St through
+            // vfuncs, and used by the dock's own autohide) is reliable, so
+            // track the pointer per frame only while the dock is hovered.
+            this._connect(this.eventActor, 'notify::hover', () => this._onHoverChanged());
+            if (this.eventActor.hover) this._startTracking();
+            for (const signal of ['child-added', 'child-removed']) {
+                try { this._connect(this._iconsActor, signal, () => this._refreshItems()); } catch (_) {}
+            }
+        } catch (error) {
+            logError(error, '[MagnificLauncher] Could not attach to dock');
+            this.detach();
+            return false;
+        }
+        this._log('attached to dock actors');
         return true;
+    }
+
+    _connect(actor, signal, callback) {
+        this._connections.push([actor, actor.connect(signal, callback)]);
+    }
+
+    _refreshItems() {
+        if (!_alive(this._iconsActor)) return;
+        const previous = new Map(this._items.map(item => [item.actor, item]));
+        const items = [];
+        for (const button of this._iconsActor.get_children()) {
+            if (!_alive(button) || !button.visible) continue;
+            // Never animate the dock item itself: Magic Lamp and the dock use it
+            // for window geometry. Animate only its icon graphic when exposed.
+            const graphic = _graphicActor(button);
+            if (!_validDimensions(graphic)) continue;
+            _watchDestroy(graphic);
+            _watchDestroy(button);
+            const [x, y] = button.get_position();
+            const width = button.get_width();
+            const height = button.get_height();
+            if (![x, y, width, height].every(Number.isFinite) || width < MIN_ICON_SIZE || height < MIN_ICON_SIZE)
+                continue;
+            let pivot = [0.5, 0.5];
+            try { pivot = graphic.get_pivot_point(); } catch (_) {}
+            items.push({button, actor: graphic, x, y, width, height,
+                baseWidth: graphic.get_width(), baseHeight: graphic.get_height(),
+                originalScaleX: graphic.scale_x, originalScaleY: graphic.scale_y,
+                originalPivot: pivot, target: 1});
+            previous.delete(graphic);
+        }
+        for (const [actor, item] of previous) {
+            _resetGraphic(actor, item);
+            _unwatchDestroy(actor);
+            if (!items.some(i => i.button === item.button)) _unwatchDestroy(item.button);
+        }
+        this._items = items;
+        this._log(`cached ${items.length} graphic icons`);
+        if (items.length === 0) {
+            const sample = this._iconsActor.get_children().slice(0, 4).map(container => {
+                const child = container.child ?? null;
+                const width = _safeDimension(container, 'get_width');
+                const height = _safeDimension(container, 'get_height');
+                const childType = child?.constructor?.name ?? 'no-child';
+                const iconType = child?.icon?.constructor?.name ?? 'no-icon';
+                return `${container.constructor?.name ?? 'actor'} ${width}x${height} child=${childType} icon=${iconType}`;
+            }).join('; ');
+            if (sample !== this._lastEmptyDiagnostic) {
+                this._lastEmptyDiagnostic = sample;
+                this._log(`no app icon graphics; direct children=${this._iconsActor.get_n_children?.() ?? 0}; ${sample}`);
+            }
+        } else {
+            this._lastEmptyDiagnostic = null;
+        }
+    }
+
+    _update(stageX, stageY) {
+        if (!Number.isFinite(stageX) || !Number.isFinite(stageY) || !_alive(this._iconsActor)) return;
+        const [ok, x, y] = this._iconsActor.transform_stage_point(stageX, stageY);
+        if (!ok || !Number.isFinite(x) || !Number.isFinite(y)) return;
+        const maxScale = _bounded(this._settings.get_double('max-scale'), 1.0, MAX_SCALE_LIMIT, 1.30);
+        const radius = _bounded(this._settings.get_double('influence-radius'), 0.5, 4.0, 1.7);
+        const duration = _boundedInt(this._settings.get_int('transition-duration'), 0, 1000, 150);
+        const curve = Math.max(1, Math.min(4, this._settings.get_int('curve-power')));
+        const shouldLogScale = this._settings.get_boolean('debug-logging') &&
+            GLib.get_monotonic_time() - this._lastScaleLogTime >= 500000;
+        let nearestDistance = Infinity;
+        let nearestScale = MIN_SCALE;
+
+        for (const item of this._items) {
+            if (!_alive(item.actor) || !_alive(item.button)) continue;
+            const cx = item.x + item.width / 2;
+            const cy = item.y + item.height / 2;
+            // Scale distance by the stable layout allocation, never by the
+            // transformed graphic's bounds. Radius is expressed in icon widths.
+            const nx = (x - cx) / Math.max(item.width, MIN_ICON_SIZE);
+            const ny = (y - cy) / Math.max(item.height, MIN_ICON_SIZE);
+            const d = Math.hypot(nx, ny);
+            const scale = scaleAtDistance(d, maxScale, radius, curve);
+            if (d < nearestDistance) {
+                nearestDistance = d;
+                nearestScale = scale;
+            }
+            if (Math.abs(scale - item.target) < 0.003) continue;
+            item.target = scale;
+            _animateGraphic(item.actor, scale, duration, item);
+        }
+        if (shouldLogScale) {
+            this._lastScaleLogTime = GLib.get_monotonic_time();
+            this._log(`pointer local=${Math.round(x)},${Math.round(y)} icons=${this._items.length} nearest-distance=${Number.isFinite(nearestDistance) ? nearestDistance.toFixed(2) : 'none'} target=${nearestScale.toFixed(3)}`);
+        }
+    }
+
+    _onHoverChanged() {
+        if (!_alive(this.eventActor)) return;
+        const hovered = this.eventActor.hover;
+        this._log(`hover=${hovered}`);
+        if (hovered) {
+            this._startTracking();
+        } else {
+            this._stopTracking();
+            this._scheduleRestore();
+        }
+    }
+
+    _startTracking() {
+        if (this._trackId) return;
+        this._lastPointer = null;
+        this._trackId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
+            if (!_alive(this.eventActor) || !this.eventActor.hover) {
+                this._trackId = 0;
+                this._scheduleRestore();
+                return GLib.SOURCE_REMOVE;
+            }
+            const [x, y] = global.get_pointer();
+            if (this._lastPointer?.[0] !== x || this._lastPointer?.[1] !== y) {
+                this._lastPointer = [x, y];
+                this._logMotionEvent(x, y);
+                this._update(x, y);
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _stopTracking() {
+        if (!this._trackId) return;
+        GLib.source_remove(this._trackId);
+        this._trackId = 0;
+    }
+
+    _logMotionEvent(x, y) {
+        if (!this._settings.get_boolean('debug-logging')) return;
+        const now = GLib.get_monotonic_time();
+        if (now - this._lastMotionEventLogTime < 500000) return;
+        this._lastMotionEventLogTime = now;
+        this._log(`pointer stage=${Math.round(x)},${Math.round(y)}`);
+    }
+
+    _scheduleRestore() {
+        const delay = _boundedInt(this._settings.get_int('restore-duration'), 0, 1000, 150);
+        // Restoration is an animation itself. No extra delay/polling source.
+        for (const item of this._items) {
+            item.target = 1;
+            _animateGraphic(item.actor, 1, delay, item);
+        }
+    }
+
+    _onDestroyed() {
+        this._stopTracking();
+        this._destroyed = true;
+        this._connections = [];
+        this._items = [];
+        this._onDestroyedCallback();
+    }
+
+    _log(message) {
+        if (this._settings.get_boolean('debug-logging'))
+            log(`[MagnificLauncher] ${message}`);
+    }
+
+    detach() {
+        this._stopTracking();
+        for (const item of this._items) {
+            _resetGraphic(item.actor, item);
+            _unwatchDestroy(item.actor);
+            _unwatchDestroy(item.button);
+        }
+        _unwatchDestroy(this.eventActor);
+        _unwatchDestroy(this._iconsActor);
+        for (const [actor, id] of this._connections) {
+            if (_alive(actor)) {
+                try { actor.disconnect(id); } catch (_) {}
+            }
+        }
+        this._connections = [];
+        this._items = [];
+    }
+}
+
+function _graphicActor(button) {
+    // Ubuntu Dock wraps each app icon in a DashItemContainer. Its visual child
+    // is the app icon; the separator is a plain St.Widget and has no such child.
+    let appIcon = button.child ?? null;
+    if (!appIcon) {
+        try { appIcon = button.get_child?.() ?? null; } catch (_) {}
+    }
+    appIcon ??= button;
+
+    // GNOME/Ubuntu dock AppIcon implementations expose their St.Icon through
+    // one of these properties. Do not fall back to scaling the full button.
+    for (const candidate of [appIcon.icon, appIcon._icon, appIcon._iconContainer]) {
+        if (_validDimensions(candidate)) return candidate;
+    }
+    return null;
+}
+
+function _validDimensions(actor) {
+    if (!_alive(actor)) return false;
+    try {
+        const width = actor.get_width();
+        const height = actor.get_height();
+        return Number.isFinite(width) && Number.isFinite(height) &&
+            width >= MIN_ICON_SIZE && height >= MIN_ICON_SIZE &&
+            width <= MAX_ICON_SIZE && height <= MAX_ICON_SIZE;
     } catch (_) {
         return false;
     }
 }
 
-/**
- * Animates a single icon actor to the given uniform scale using Clutter easing.
- *
- * Anti-distortion measures applied here:
- *  • pivot_point = (0.5, 0.5) — icon grows from its centre, no positional shift.
- *  • magnification_filter — NEAREST for pixel-sharp scaling, LINEAR (default)
- *    for smooth blending. Controlled by the `sharp-scaling` setting.
- *  • offscreen_redirect = NEVER during animation — prevents the double-sampling
- *    artefact that occurs when a cached offscreen texture is upscaled again.
- *
- * @param {Clutter.Actor} actor
- * @param {number}        scale     Target scale value.
- * @param {number}        maxScale  Upper clamp to prevent drift (pass hoveredScale).
- */
-function _animateIconScale(actor, scale, maxScale = 4.0) {
-    if (!_isActorAlive(actor)) return;
+function _alive(actor) {
+    return !!actor && !_destroyedActors.has(actor);
+}
 
-    const duration = _settings?.get_int('anim-duration') ?? 120;
-    const clamped = Math.max(1.0, Math.min(maxScale, scale));
-
-    // Skip if already at this scale to avoid redundant transitions.
-    if (Math.abs(actor.scale_x - clamped) < 0.001) return;
-
+function _safeDimension(actor, getter) {
     try {
-        // Scale from the icon's visual centre so it doesn't jump sideways.
-        actor.set_pivot_point(0.5, 0.5);
+        const value = actor[getter]();
+        return Number.isFinite(value) ? Math.round(value) : 'invalid';
+    } catch (_) {
+        return 'unavailable';
+    }
+}
 
-        // Apply the magnification filter on scale-up; restore on scale-down.
-        if (clamped > 1.0) {
-            const sharp = _settings?.get_boolean('sharp-scaling') ?? false;
-            actor.magnification_filter = sharp
-                ? Clutter.ScalingFilter.NEAREST
-                : Clutter.ScalingFilter.LINEAR;
+function _bounded(value, min, max, fallback) {
+    return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
+}
 
-            // Disable offscreen caching while the icon is enlarged to avoid
-            // rendering the pre-scaled texture and then upscaling it again.
-            actor.offscreen_redirect = Clutter.OffscreenRedirect.NEVER;
-        } else {
-            // Restoring to 1.0 — let the dock manage offscreen redirect again.
-            actor.offscreen_redirect = Clutter.OffscreenRedirect.AUTOMATIC;
-        }
+function _boundedInt(value, min, max, fallback) {
+    return Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback;
+}
 
+function _animateGraphic(actor, scale, duration, item = null) {
+    if (!_validDimensions(actor)) return;
+    const factor = _bounded(scale, MIN_SCALE, MAX_SCALE_LIMIT, MIN_SCALE);
+    const targetX = (item?.originalScaleX ?? 1) * factor;
+    const targetY = (item?.originalScaleY ?? 1) * factor;
+    try {
+        actor.set_pivot_point(0.5, 1.0);
+        if (Math.abs(actor.scale_x - targetX) < 0.002 && Math.abs(actor.scale_y - targetY) < 0.002)
+            return;
         actor.ease({
-            scale_x: clamped,
-            scale_y: clamped,
-            duration,
-            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            scale_x: targetX,
+            scale_y: targetY,
+            duration: _boundedInt(duration, 0, 1000, 150),
+            mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
         });
+    } catch (_) {}
+}
+
+function _resetGraphic(actor, original = null) {
+    if (!_alive(actor)) return;
+    try {
+        // Remove only this extension's animated properties, retaining unrelated
+        // transitions that may belong to the dock or Magic Lamp.
+        actor.remove_transition('scale-x');
+        actor.remove_transition('scale-y');
+        actor.set_scale(original?.originalScaleX ?? 1, original?.originalScaleY ?? 1);
+        const pivot = original?.originalPivot;
+        actor.set_pivot_point(pivot?.[0] ?? 0.5, pivot?.[1] ?? 0.5);
     } catch (_) {}
 }
