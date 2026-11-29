@@ -14,6 +14,7 @@ mkdir -p "${DEST}/schemas"
 # Copia os arquivos da extensão
 cp "${SCRIPT_DIR}/metadata.json" "${DEST}/metadata.json"
 cp "${SCRIPT_DIR}/extension.js"  "${DEST}/extension.js"
+cp "${SCRIPT_DIR}/magnification.js" "${DEST}/magnification.js"
 cp "${SCRIPT_DIR}/prefs.js"      "${DEST}/prefs.js"
 cp "${SCRIPT_DIR}/schemas/"*.xml "${DEST}/schemas/"
 

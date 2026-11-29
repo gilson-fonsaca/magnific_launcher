@@ -2,7 +2,7 @@
 
 A GNOME Shell extension that adds a **macOS-style magnification wave effect** to dock icons when the mouse hovers over them.
 
-The hovered icon grows by a configurable number of pixels and neighbouring icons scale down progressively, creating the familiar ripple effect from the macOS dock — all without touching the dock's CSS or layout.
+Icons scale continuously according to their distance from the pointer, creating a smooth macOS-style wave without changing dock layout or CSS.
 
 ---
 
@@ -35,6 +35,7 @@ If this extension helps you, consider buying me a coffee:
 | 47          | ✓         |
 | 48          | ✓         |
 | 49          | ✓         |
+| 50          | ✓         |
 
 ---
 
@@ -147,24 +148,27 @@ Or use the **GNOME Extensions** app and click the settings gear next to *Magnifi
 
 | Setting | Default | Range | Description |
 |---|---|---|---|
-| **Zoom amount** | `8` px | 2 – 64 px | Extra pixels added to the hovered icon's size. Scale is computed as `(iconSize + zoomPixels) / iconSize`, so the visual growth is always the same absolute pixel amount. |
-| **Neighbour step** | `0.10` | 0.00 – 0.50 | Scale reduction applied per ring of icons around the hovered icon. `0.00` = all visible icons zoom equally (flat); `0.50` = only the immediate neighbours receive any zoom (narrow wave). |
-| **Sharp scaling** | off | on / off | Use nearest-neighbour filter instead of bilinear. Produces crisp pixel edges but may look jagged at non-integer zoom levels. Recommended for flat/solid icon themes. |
+| **Maximum scale** | `1.30` | 1.00 – 1.60 | Maximum visual scale, relative to the original icon size. |
+| **Neighbour influence** | `2.50` icon widths | 0.50 – 4.00 | Distance around the pointer over which neighbouring icons receive a smooth increase. |
+| **Neighbour falloff** | `1` | 1 – 4 | Higher values concentrate magnification closer to the pointer. |
 
-**How the wave is calculated** (example: 48 px icons, zoom = 8 px, step = 0.10):
+Scale follows the pointer continuously. A smooth curve maps each icon's horizontal distance from the pointer to the configured maximum, so neighbouring icons form a wave. Icons move apart to make room and the row stays centred on the dock; the invisible real buttons move with the drawn icons, so clicks and tooltips land on the icon you see. The "show apps" button takes part in the wave; separators move with their neighbours.
+
+On a bottom Ubuntu Dock / Dash to Dock the dock itself is never resized: while the pointer is over it, the icons are shown through live clones in an overlay just below the dock, with a wave-shaped background that matches the dock's colour, border and corners. This keeps Desktop Icons (e.g. the trash) and intellihide unaffected.
 
 ```
-hoveredScale  = (48 + 8) / 48 = 1.167
-distance 1    = 1.167 − 0.10  = 1.07
-distance 2    = 1.167 − 0.20  = 0.97 → clamped to 1.0  (no zoom)
+center        = 1.30
+nearby icon   = smooth intermediate scale
+outside range = 1.00
 ```
 
 ### Animation
 
 | Setting | Default | Range | Description |
 |---|---|---|---|
-| **Animation duration** | `120` ms | 50 – 500 ms | Duration of the zoom-in / zoom-out ease animation. |
-| **Restore delay** | `40` ms | 0 – 200 ms | Delay before icons return to normal size after the pointer leaves the dock. Prevents flickering on quick pointer passes. |
+| **Transition duration** | `150` ms | 0 – 1000 ms | How quickly icons follow the pointer. |
+| **Restoration duration** | `150` ms | 0 – 1000 ms | How quickly icons return to their original size. |
+| **Diagnostic logging** | off | on / off | Log dock attachment and icon discovery to the GNOME Shell journal. |
 
 ---
 
@@ -188,13 +192,12 @@ distance 2    = 1.167 − 0.20  = 0.97 → clamped to 1.0  (no zoom)
 
 ### Icons snap to size instead of animating smoothly
 
-Make sure hardware acceleration is working. On VMs or software renderers, Clutter animations may be choppy. Try lowering the **Animation duration** to `60 ms` in the preferences.
+Make sure hardware acceleration is working. On VMs or software renderers, Clutter animations may be choppy. Try lowering the **Transition duration** to `60 ms` in the preferences.
 
 ### Icons look blurry when zoomed
 
-- Keep **Zoom amount** between 6–16 px. Larger values amplify the blur inherent to upscaling pre-rendered icon textures.
-- Enable **Sharp scaling** in the preferences for pixel-sharp edges (best with flat/solid icon themes).
-- Both options are in **Preferences → Magnification**.
+- Keep **Maximum scale** at or below `1.30`. Larger values amplify the blur inherent to upscaling pre-rendered icon textures.
+- Alternatively, increase the dock's own icon size so less upscaling is needed.
 
 ### Icons shift position when zoomed
 
@@ -218,9 +221,12 @@ GNOME Shell extension APIs can change between major versions. Check the `shell-v
 magnific_launcher/
 ├── metadata.json        Extension manifest (uuid, shell-version, settings-schema)
 ├── extension.js         Main extension logic (ES module, GNOME Shell 47+)
+├── magnification.js     Pure bounded magnification curve
 ├── prefs.js             Preferences UI (libadwaita, GNOME Shell 47+)
 ├── schemas/
 │   └── org.gnome.shell.extensions.magnific-launcher.gschema.xml
+├── tests/
+│   └── magnification.test.mjs
 ├── install.sh           Install & compile schema script
 ├── uninstall.sh         Uninstall script
 └── README.md            This file
