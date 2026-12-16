@@ -41,6 +41,7 @@ export default class MagnificLauncher extends Extension {
         _settings = this.getSettings();
         this._controllers = [];
         this._attachToDocks();
+        log(`[MagnificLauncher] attached to ${this._controllers.length} dock(s)`);
 
         // Re-attach if the shell layout changes (e.g. a dock extension enables later).
         this._overviewHiddenId = Main.overview.connect('hidden', () => {
@@ -140,9 +141,19 @@ function _findDashContainers() {
     if (results.length === 0) {
         try {
             const dtd = Main.extensionManager?.lookup('dash-to-dock@micxgx.gmail.com');
-            if (dtd?.state === 1 && dtd.stateObj?.dockManager) {
-                const docks = dtd.stateObj.dockManager._allDocks ?? dtd.stateObj.dockManager.docks ?? [];
-                _pushFromDockedDashes(docks);
+            if (dtd?.state === 1) {
+                // Dash to Dock <= v9x exposed dockManager on stateObj; since v100
+                // it is a module-level export, invisible from here. Fall back to
+                // the chrome-tracked DockedDash actors registered with the layout
+                // manager (same architecture as Ubuntu Dock).
+                let docks = dtd.stateObj?.dockManager?._allDocks
+                    ?? dtd.stateObj?.dockManager?.docks;
+                if (!docks || docks.length === 0) {
+                    docks = (Main.layoutManager?._trackedActors ?? [])
+                        .map(e => e.actor)
+                        .filter(a => a?._box && a?.dash?._box);
+                }
+                _pushFromDockedDashes(docks ?? []);
             }
         } catch (_) { /* extension not present */ }
     }
